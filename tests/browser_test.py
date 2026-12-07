@@ -1,70 +1,3 @@
-
-
-v31-file-build-fix.txt
-文件
-
-v31-file-app-fix.txt
-文件
-
-v31-file-browser-test.txt
-文件
-
-貼上的文字 (1)(20261207-162133).txt
-文件
-
-處理時間為 18s
-這次的問題找到了，而且不用再修改 PDF 引擎。
-
-你應該是不小心把 app.js 的 JavaScript 程式碼貼進了 browser_test.py。
-
-小 G 剛才逐行比對了上一輪提供的修正檔，確認錯誤紀錄中的第 50 行，與 app.js 的第 50 行完全一致。
-
-因此 Python 嘗試執行 JavaScript，才會出現：
-
-SyntaxError: invalid decimal literal
-這次只需要修正一個檔案
-browser_test.py
-
-已重新確認內容及 Python 語法，共 165 行
- 語法檢查通過
-
-下載正確的 browser_test.py⁠
-
-下載後用記事本開啟，複製全部內容並覆蓋 GitHub 上的 tests/browser_test.py。
-
-正確的程式碼開頭應該長這樣：
-
-"""Actual Chromium tests. --fixture tests UI protocol only; default requires real dist."""
-import argparse, contextlib, hashlib, http.server, io, json, os, pathlib, subprocess, tempfile, threading, zipfile
-from playwright.sync_api import sync_playwright, expect
-from pypdf import PdfReader, PdfWriter
-
-確認無誤後，提交並重新執行 Actions。
-
-目前的建置進度
-相依套件安裝
-通過
-漏洞掃描（0 個已知漏洞）
-通過
-PDF 引擎及單元測試（8/8）
-通過
-HTML 網站封裝
-通過
-瀏覽器測試程式
-語法錯誤
-網站模式預覽測試
-尚未執行
-本機 HTML 預覽測試
-尚未執行
-其他檔案全部不要動。 這次只是測試檔案的內容放錯了，尚未真正執行新版預覽測試，所以也還不能判斷上一輪的 Worker 修正是否成功。
-
-
-browser_test.py
-程式碼
-
-
-
-
 """Actual Chromium tests. --fixture tests UI protocol only; default requires real dist."""
 import argparse, contextlib, hashlib, http.server, io, json, os, pathlib, subprocess, tempfile, threading, zipfile
 from playwright.sync_api import sync_playwright, expect
@@ -161,3 +94,72 @@ try:
     page.locator('#range').fill('2-3');page.locator('#selectRange').click()
     with page.expect_download() as d: page.locator('#extract').click()
     if not a.fixture: assert len(PdfReader(d.value.path()).pages)==2
+    page.locator('#none').click();page.locator('#chunk').fill('2')
+    with page.expect_download() as d: page.locator('#split').click()
+    if not a.fixture:
+        with zipfile.ZipFile(d.value.path()) as z: assert z.testzip() is None and [len(PdfReader(io.BytesIO(z.read(n))).pages) for n in z.namelist()]==[2,1]
+    ok('Offline extract and split downloads'+(' (fixture only)' if a.fixture else ' with independent PDF/ZIP verification'))
+    page.locator('#files').set_input_files({'name':'bad.pdf','mimeType':'application/pdf','buffer':b'not a PDF'});expect(page.locator('#status')).to_contain_text('未加入',timeout=15000);assert page.locator('.page').count()==3;ok('Non-PDF rejected without changing workspace')
+    if not a.fixture:
+        page.locator('#files').set_input_files({'name':'locked.pdf','mimeType':'application/pdf','buffer':locked});expect(page.locator('#status')).to_contain_text('未加入',timeout=15000);assert page.locator('.page').count()==3;ok('Encrypted PDF rejected')
+    assert page.evaluate('''async()=>({local:localStorage.length,session:sessionStorage.length,db:(await indexedDB.databases()).length,cache:(await caches.keys()).length,sw:(await navigator.serviceWorker.getRegistrations()).length})''')=={'local':0,'session':0,'db':0,'cache':0,'sw':0};ok('No application storage, cache, or service-worker registrations')
+    page.once('dialog',lambda dialog:dialog.accept());page.locator('#reset').click();expect(page.locator('#status')).to_contain_text('處理引擎就緒',timeout=15000);assert page.locator('.page').count()==0;ok('Reset terminates worker and clears workspace')
+    if not a.fixture:
+        bulk=pdf([(210+i,310,0) for i in range(55)])
+        page.locator('#files').set_input_files({'name':'bulk.pdf','mimeType':'application/pdf','buffer':bulk});expect(page.locator('#count')).to_contain_text('55 頁',timeout=20000);expect(page.locator('.page')).to_have_count(10)
+        for n in [20,30,50,10]:
+            page.locator('#pageSize').select_option(str(n));expect(page.locator('.page')).to_have_count(n)
+        page.locator('.page').first.drag_to(page.locator('#dropNext'));expect(page.locator('#viewCount')).to_contain_text('11–20 / 55');assert page.locator('.page').first.locator('.paper small').inner_text()=='0°'
+        page.locator('#range').fill('11');page.locator('#selectRange').click()
+        with page.expect_download() as d:page.locator('#extract').click()
+        assert int(PdfReader(d.value.path()).pages[0].mediabox.width)==210
+        page.locator('#viewPrev').click();expect(page.locator('#viewCount')).to_contain_text('1–10 / 55');page.locator('#all').click();expect(page.locator('#count')).to_contain_text('已選 55 頁')
+        page.once('dialog',lambda dialog:dialog.accept());page.locator('#reset').click();expect(page.locator('#status')).to_contain_text('處理引擎就緒',timeout=15000);assert page.locator('.page').count()==0
+        ok('10/20/30/50 page limits, cross-group drag and actual output order, global selection')
+    assert not errors,errors;assert all(x in ['/','/favicon.ico'] for x in requests),requests;ok('No additional network requests to test server during operations')
+    ctx.set_offline(False)
+    if missing:
+        page.goto(url+'/missing');expect(page.locator('#status')).to_contain_text('引擎尚未建置',timeout=15000);assert page.locator('#pick').is_disabled() and page.locator('#merge').is_disabled();ok('Missing-engine failure closes all import and export controls')
+    if not a.fixture:
+        # Regression gate: the actual downloaded HTML must work when double-clicked.
+        # Use a fresh context with network offline and no security-bypass switches.
+        local=browser.new_context(accept_downloads=True,viewport={'width':1160,'height':920})
+        local.set_offline(True)
+        lp=local.new_page(); local_errors=[]; local_warnings=[]; external=[]
+        lp.on('pageerror',lambda e:local_errors.append(str(e)))
+        lp.on('console',lambda m:local_warnings.append(m.text) if m.type in ('error','warning') else None)
+        lp.on('request',lambda r:external.append(r.url) if r.url.startswith(('http://','https://','ws://','wss://')) else None)
+        try:
+            lp.goto((ROOT/'dist/index.html').resolve().as_uri())
+            assert lp.url.startswith('file:'),lp.url
+            expect(lp.locator('#status')).to_contain_text('處理引擎就緒。',timeout=15000)
+            lp.locator('#files').set_input_files([{'name':'local-a.pdf','mimeType':'application/pdf','buffer':first},{'name':'local-b.pdf','mimeType':'application/pdf','buffer':second}])
+            expect(lp.locator('.page')).to_have_count(3,timeout=15000)
+            expect(lp.locator('canvas[data-rendered="true"]')).to_have_count(3,timeout=90000)
+            assert lp.locator('.page canvas').first.evaluate("c=>{const d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;return Array.from(d).some((x,i)=>i%4!==3&&x<180)}")
+            lp.locator('.paper').first.dblclick()
+            expect(lp.locator('.page')).to_have_count(1)
+            expect(lp.locator('canvas[data-rendered="true"]')).to_have_count(1,timeout=30000)
+            assert lp.locator('canvas').evaluate('c=>Math.max(c.width,c.height)')>280
+            lp.locator('.paper').first.dblclick()
+            expect(lp.locator('canvas[data-rendered="true"]')).to_have_count(3,timeout=90000)
+            lp.locator('.page').first.get_by_role('button',name='旋轉 90 度：工作區第 1 頁').click()
+            expect(lp.locator('.page').first.locator('canvas[data-rendered="true"]')).to_have_count(1,timeout=30000)
+            assert lp.locator('.page').first.locator('canvas').evaluate('c=>c.width>c.height')
+            with lp.expect_download() as d: lp.locator('#merge').click()
+            result=PdfReader(d.value.path())
+            assert len(result.pages)==3 and result.pages[0].rotation==90
+            assert not local_errors,local_errors
+            assert not external,external
+            assert not any('cross-origin redirects' in x or 'PDF PREVIEW FAILURE' in x for x in local_warnings),local_warnings
+            ok('Actual file:// HTML, offline thumbnails, double-click, rotation, PDF download and no external requests')
+        except Exception:
+            print('FILE MODE DIAGNOSTIC:',browser.version,lp.url,flush=True)
+            print('FILE MODE PAGE ERRORS:',repr(local_errors)[:4000],flush=True)
+            print('FILE MODE CONSOLE:',repr(local_warnings)[:8000],flush=True)
+            raise
+        finally:
+            local.close()
+    browser.close()
+finally:server.shutdown()
+print(f'{len(checks)} checks passed; mode={"UI TEST FIXTURE (not PDF engine)" if a.fixture else "REAL ENGINE"}.')
