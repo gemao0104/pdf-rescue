@@ -1,12 +1,12 @@
 'use strict';
-// PDF_RESCUE_PREVIEW_V31_FIX2
+// PDF_RESCUE_PREVIEW_V31_FILE_FIX
 (()=>{
   const $=id=>document.getElementById(id), status=(msg,fatal=false)=>{$('status').textContent=msg;$('status').classList.toggle('fatal',fatal);};
   let pages=[],history=[],sources=[],worker=null,ready=false,busy=false,serial=0,seq=0,pending=null,drag=null,epoch=0;
   const downloads=new Set();
   let pageSize=10,viewPage=0,focusId=null;
   let previewSession=makePreviewSession();
-  function makePreviewSession(){return {gen:0,chain:Promise.resolve(),port:null,pdfWorker:null,url:null,doc:null,docId:null,task:null,renderTask:null,closed:false};}
+  function makePreviewSession(){return {gen:0,chain:Promise.resolve(),port:null,workerFailure:null,pdfWorker:null,url:null,doc:null,docId:null,task:null,renderTask:null,closed:false};}
   function cancelPreview(){const ps=previewSession;ps.gen++;try{ps.renderTask?.cancel();}catch{}return ps.gen;}
   function disposePreview(){const ps=previewSession;ps.closed=true;cancelPreview();try{ps.port?.terminate();}catch{}try{ps.pdfWorker?.destroy();}catch{}if(ps.url)URL.revokeObjectURL(ps.url);previewSession=makePreviewSession();}
   function deadline(promise,ms){let t;return Promise.race([promise,new Promise((_,reject)=>{t=setTimeout(()=>reject(Error('預覽逾時')),ms);})]).finally(()=>clearTimeout(t));}
@@ -15,10 +15,20 @@
     if(ps.docId===source.id&&ps.doc)return ps.doc;
     if(ps.task){await deadline(ps.task.destroy(),5000);ps.task=null;ps.doc=null;ps.docId=null;}
     if(ps.closed)throw Error('預覽已取消');
-    if(!ps.port){ps.url=URL.createObjectURL(new Blob([PDF_PREVIEW_WORKER],{type:'text/javascript'}));ps.port=new Worker(ps.url,{type:'module',name:'pdf-rescue-preview'});ps.pdfWorker=PDF_PREVIEW_API.PDFWorker.create({port:ps.port});}
+    if(!ps.port){
+      ps.url=URL.createObjectURL(new Blob([PDF_PREVIEW_WORKER],{type:'text/javascript'}));
+      // Keep the renderer isolated; use a classic worker for both HTTP and file:.
+      ps.port=new Worker(ps.url,{type:'classic',name:'pdf-rescue-preview'});
+      ps.workerFailure=new Promise((_,reject)=>{
+        ps.port.addEventListener('error',event=>{event.preventDefault();reject(Error('預覽 Worker 啟動失敗'));},{once:true});
+        ps.port.addEventListener('messageerror',()=>reject(Error('預覽 Worker 訊息失敗')),{once:true});
+      });
+      ps.workerFailure.catch(()=>{}); // The document/page/render awaits observe the rejection.
+      ps.pdfWorker=PDF_PREVIEW_API.PDFWorker.create({port:ps.port});
+    }
     const data=new Uint8Array(await source.file.arrayBuffer());if(ps.closed)throw Error('預覽已取消');
     ps.task=PDF_PREVIEW_API.getDocument({data,worker:ps.pdfWorker,enableXfa:false,isEvalSupported:false,useWasm:false,useWorkerFetch:false,disableWorkerRendering:true,disableFontFace:true,useSystemFonts:true,isOffscreenCanvasSupported:false,isImageDecoderSupported:false,enableHWA:false,enableWebGPU:false,maxImageSize:16000000,canvasMaxAreaInBytes:64000000,stopAtErrors:true,cMapUrl:'embedded/',standardFontDataUrl:'embedded/',BinaryDataFactory:OfflineBinaryFactory,verbosity:0});
-    ps.doc=await deadline(ps.task.promise,15000);ps.docId=source.id;return ps.doc;
+    ps.doc=await deadline(Promise.race([ps.task.promise,ps.workerFailure]),15000);ps.docId=source.id;return ps.doc;
   }
   function queuePreviews(jobs,gen){
     const ps=previewSession;if(!jobs.length)return;
@@ -29,15 +39,15 @@
         let page,stage='source';try{
           const source=sources.find(x=>x.id===p.doc);if(!source)throw Error('找不到來源');
           stage='document';const doc=await getPreviewDoc(ps,source);if(ps.closed||gen!==ps.gen)return;
-          stage='page';page=await deadline(doc.getPage(p.index+1),10000);if(ps.closed||gen!==ps.gen)return;
+          stage='page';page=await deadline(Promise.race([doc.getPage(p.index+1),ps.workerFailure]),10000);if(ps.closed||gen!==ps.gen)return;
           const angle=(p.base+p.rot)%360,v0=page.getViewport({scale:1,rotation:angle});
           if(!Number.isFinite(v0.width)||!Number.isFinite(v0.height)||v0.width<=0||v0.height<=0)throw Error('頁面大小異常');
           const bound=large?1500:280,scale=Math.min(bound/v0.width,bound/v0.height,large?4:2);
           const viewport=page.getViewport({scale,rotation:angle});canvas.width=Math.max(1,Math.ceil(viewport.width));canvas.height=Math.max(1,Math.ceil(viewport.height));
           stage='render';const task=page.render({canvas,canvasContext:canvas.getContext('2d',{alpha:false}),viewport,annotationMode:PDF_PREVIEW_API.AnnotationMode.DISABLE,background:'#ffffff'});ps.renderTask=task;
-          await deadline(task.promise,12000);if(ps.closed||gen!==ps.gen)return;
+          await deadline(Promise.race([task.promise,ps.workerFailure]),12000);if(ps.closed||gen!==ps.gen)return;
           canvas.hidden=false;canvas.dataset.rendered='true';message.hidden=true;
-        }catch(e){if(ps.closed||gen!==ps.gen)return;const type=String(e?.name||'Error').replace(/[^a-zA-Z0-9_]/g,'').slice(0,60);const code=e?.message==='預覽逾時'?'TIMEOUT':e?.message==='內建字型或 CMap 資源缺失'?'ASSET_MISSING':type;console.warn('PDF PREVIEW FAILURE: stage='+stage+' code='+code);message.textContent='無法完整預覽此頁（'+stage+'/'+code+'）；請用核准的 PDF 閱讀器核對';message.classList.add('preview-error');canvas.width=0;canvas.height=0;if(e?.message==='預覽逾時'||!ps.doc){for(const j of jobs)if(j.canvas.dataset.rendered!=='true'){j.message.textContent='預覽已中止，可按重新預覽重試';j.message.classList.add('preview-error');}disposePreview();return;}}
+        }catch(e){if(ps.closed||gen!==ps.gen)return;const type=String(e?.name||'Error').replace(/[^a-zA-Z0-9_]/g,'').slice(0,60);const code=e?.message==='預覽逾時'?'TIMEOUT':e?.message==='內建字型或 CMap 資源缺失'?'ASSET_MISSING':e?.message==='預覽 Worker 啟動失敗'?'WORKER_START_FAILED':e?.message==='預覽 Worker 訊息失敗'?'WORKER_MESSAGE_FAILED':type;console.warn('PDF PREVIEW FAILURE: stage='+stage+' code='+code);message.textContent='無法完整預覽此頁（'+stage+'/'+code+'）；請用核准的 PDF 閱讀器核對';message.classList.add('preview-error');canvas.width=0;canvas.height=0;if(e?.message==='預覽逾時'||code==='WORKER_START_FAILED'||code==='WORKER_MESSAGE_FAILED'||!ps.doc){for(const j of jobs)if(j.canvas.dataset.rendered!=='true'){j.message.textContent='預覽已中止（'+code+'），可按重新預覽重試';j.message.classList.add('preview-error');}disposePreview();return;}}
         finally{ps.renderTask=null;try{page?.cleanup();}catch{}}
       }
     });
