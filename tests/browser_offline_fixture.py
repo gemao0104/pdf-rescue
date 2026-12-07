@@ -1,0 +1,20 @@
+"""No-navigation smoke test on about:blank; only tests UI and CSP using a fixture worker."""
+import json, pathlib, subprocess, argparse
+from playwright.sync_api import sync_playwright, expect
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+parser=argparse.ArgumentParser();parser.add_argument('--screenshot');args=parser.parse_args()
+def build(worker):
+    return json.loads(subprocess.check_output(['node','-e',"console.log(JSON.stringify(require('./build.cjs').makeHtml(process.argv[1])));",worker],cwd=ROOT))['html']
+fixture="""let n=0;onmessage=({data:m})=>{let result;switch(m.op){case 'ping':result=true;break;case 'add':n++;result=n===1?{n:2,rotations:[0,90]}:{n:1,rotations:[0]};break;case 'build':result=new Uint8Array([37,80,68,70,45,49,46,55]);break;case 'split':result=new Blob(['test-only'],{type:'application/zip'});break;}postMessage({req:m.req,ok:true,result});};"""
+with sync_playwright() as pw:
+    browser=pw.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox']);ctx=browser.new_context(viewport={'width':1160,'height':920},accept_downloads=True);page=ctx.new_page()
+    page.set_content(build(''));expect(page.locator('#status')).to_contain_text('尚未建置',timeout=15000);assert page.locator('#pick').is_disabled() and page.locator('#merge').is_disabled();print('PASS: missing engine disables import/export',flush=True)
+    if args.screenshot:page.screenshot(path=args.screenshot,full_page=True)
+    page=ctx.new_page();page.set_content(build(fixture));expect(page.locator('#status')).to_contain_text('處理引擎就緒',timeout=15000);print('PASS: fixture worker startup',flush=True)
+    probe=page.evaluate('''async()=>{const violations=[];document.addEventListener('securitypolicyviolation',e=>violations.push(e.effectiveDirective));window.cspProbe=0;const s=document.createElement('script');s.textContent='window.cspProbe=1';document.body.append(s);s.remove();try{await fetch('https://example.invalid/probe');}catch{}await new Promise(r=>setTimeout(r,150));return {violations,inline:window.cspProbe===0};}''');assert probe['inline'] and 'connect-src' in probe['violations'] and 'script-src-elem' in probe['violations'],probe;print('PASS: observed CSP violations for inline JS and fetch',flush=True)
+    ctx.set_offline(True);page.locator('#files').set_input_files([{'name':'測試A.pdf','mimeType':'application/pdf','buffer':b'%PDF-1.7\nfixture'},{'name':'<img onerror=alert(1)>.pdf','mimeType':'application/pdf','buffer':b'%PDF-1.7\nfixture'}]);expect(page.locator('.page')).to_have_count(3,timeout=15000);assert page.locator('.page img').count()==0;assert page.locator('.name').last.inner_text()=='<img onerror=alert(1)>.pdf';print('PASS: offline fixture input and safe filename text',flush=True)
+    page.locator('.page').nth(2).get_by_role('button',name='向前移動：工作區第 3 頁').click();page.locator('.page').nth(1).get_by_role('button',name='向前移動：工作區第 2 頁').click();assert page.locator('.name').first.inner_text().startswith('<img');page.locator('#range').fill('2');page.locator('#selectRange').click();page.locator('#rotate').click();assert page.locator('.page').nth(1).locator('.paper small').inner_text()=='90°';page.locator('#undo').click();assert page.locator('.page').nth(1).locator('.paper small').inner_text()=='0°';page.locator('#remove').click();assert page.locator('.page').count()==2;page.locator('#undo').click();assert page.locator('.page').count()==3;print('PASS: reorder, range, rotate, delete, undo',flush=True)
+    page.locator('#files').set_input_files({'name':'bad.pdf','mimeType':'application/pdf','buffer':b'not a PDF'});expect(page.locator('#status')).to_contain_text('未加入',timeout=15000);assert page.locator('.page').count()==3;print('PASS: non-PDF header rejection',flush=True)
+    page.once('dialog',lambda d:d.accept());page.locator('#reset').click();expect(page.locator('#status')).to_contain_text('處理引擎就緒',timeout=15000);assert page.locator('.page').count()==0;print('PASS: worker reset clears workspace',flush=True)
+    browser.close()
+print('7 fixture-only browser smoke checks passed; NO real PDF engine was used.')

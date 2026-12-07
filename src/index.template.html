@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="__CSP__">
+<meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PDF 救難中心 3.0</title><style>__STYLE__</style></head>
+<body><main>
+<header class="mast"><div><div class="eyebrow">PDF RESCUE / LOCAL FIRST</div><h1>PDF 救難中心<span>.</span></h1><p>文件不必離開電腦，公文也不必再折磨你。</p></div><div class="version">V3.0　<span>本機處理</span></div></header>
+<div class="notice"><strong>資安提醒</strong>　正式使用須經機關審查核准。請先用非敏感測試文件；不支援加密、簽章、表單、註解或含互動動作的 PDF。不是病毒清除或個資遮蔽工具。</div>
+<section class="panel"><div class="section-title"><span class="number">01</span><div><h2>加入文件</h2><p>單檔 50 MiB · 合計 100 MiB · 最多 300 頁</p></div></div>
+<div id="drop" class="drop"><div class="dropicon" aria-hidden="true">↓</div><strong>將 PDF 拖曳至這裡</strong><p>支援多檔案，依加入順序排列</p><button id="pick" class="primary" disabled>選擇 PDF 文件</button><input id="files" type="file" accept=".pdf,application/pdf" multiple hidden disabled></div>
+<div class="status" role="status" aria-live="polite" id="status">正在驗證處理引擎…</div><button id="reset" class="link" disabled>清空工作區／中止處理</button></section>
+<section class="panel"><div class="section-title"><span class="number">02</span><div><h2>整理頁面</h2><p id="count">尚未加入文件</p></div></div>
+<div class="toolbar"><button id="all" disabled>全選</button><button id="none" disabled>取消選取</button><button id="rotate" disabled>選取頁 ↻ 90°</button><button id="remove" disabled>刪除選取</button><button id="reverse" disabled>反轉順序</button><button id="undo" disabled>復原</button></div>
+<div class="range"><label for="range">指定頁碼</label><input id="range" type="text" maxlength="1600" placeholder="例如 1, 3, 5-8" disabled><button id="selectRange" disabled>選取</button></div>
+<p class="hint">可拖曳排序，或使用每張卡片的方向鍵。卡片標示來源及原始頁碼，不渲染 PDF 內容。</p>
+<div id="pages" class="pages"><div class="empty">文件加入後，頁面將出現在這裡。</div></div></section>
+<section class="panel"><div class="section-title"><span class="number">03</span><div><h2>輸出文件</h2><p>另存新檔，不修改原始文件。</p></div></div>
+<div class="range"><label for="filename">輸出檔名</label><input id="filename" type="text" value="整理完成" maxlength="100" disabled></div>
+<div class="outputs"><div><h3>合併／整理</h3><p>輸出目前工作區的全部頁面。</p><button class="primary" id="merge" disabled>輸出全部 PDF</button></div><div><h3>擷取</h3><p>依目前順序輸出已選取頁面。</p><button id="extract" disabled>輸出選取頁</button></div><div><h3>分割</h3><p>將選取頁（未選取則全部）分批打包。</p><label for="chunk">每份頁數</label> <input type="number" id="chunk" min="1" max="300" value="1" disabled><button id="split" disabled>下載分割 ZIP</button></div></div></section>
+<footer>不設上傳 API、外部 CDN、分析追蹤或持久資料儲存。下載檔案仍會留在電腦；清空並不等於安全抹除。請檢查輸出內容、頁數及版面。<br>公文已經夠難搞了，PDF 就不要再鬧了。</footer>
+</main><script>__APP__</script></body></html>

@@ -1,0 +1,3 @@
+# Test-only tools; never distributed to client/browser runtime.
+playwright==1.57.0
+pypdf==5.9.0
