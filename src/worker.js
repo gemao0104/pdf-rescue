@@ -25,7 +25,7 @@ async function build(items){
   checkItems(items);const out=await PDFLib.PDFDocument.create({updateMetadata:false});out.setCreator('PDF Rescue 3.0');out.setProducer('PDF Rescue 3.0');
   // Batch copy per source to preserve shared resource references and avoid excess memory.
   const groups=new Map(),copied=new Map();items.forEach((p,i)=>{if(!groups.has(p.doc))groups.set(p.doc,[]);groups.get(p.doc).push({p,i});});
-  for(const [doc,group] of groups){const pp=await out.copyPages(docs.get(doc).pdf,group.map(x=>x.p.index));group.forEach((x,j)=>copied.set(x.i,pp[j]));}
+  for(const [doc,group] of groups){const pp=await out.copyPages(docs.get(doc).pdf,Array.from(group, x => x.p.index));group.forEach((x,j)=>copied.set(x.i,pp[j]));}
   items.forEach((p,i)=>{const pg=copied.get(i);pg.setRotation(PDFLib.degrees((pg.getRotation().angle+p.rot+360)%360));for(const key of ['Annots','AA','AF','Metadata','PieceInfo','PresSteps','B','Trans','Dur'])pg.node.delete(PDFLib.PDFName.of(key));out.addPage(pg);});
   const result=await out.save({addDefaultPage:false,useObjectStreams:true,updateFieldAppearances:false});if(result.length>LIMIT.output)throw publicError('輸出容量超限');return result;
 }
