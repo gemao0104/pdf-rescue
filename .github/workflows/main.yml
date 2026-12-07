@@ -21,8 +21,10 @@ jobs:
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.13'
-      - name: Install pinned dependencies without lifecycle scripts
-        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Resolve exact preview version and lock integrity
+        run: npm install --package-lock-only --ignore-scripts --omit=optional --no-audit --no-fund
+      - name: Install locked dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts --omit=optional --no-audit --no-fund
       - name: Install test-only tools
         run: |
           python -m pip install -r tests/requirements.txt
@@ -34,7 +36,7 @@ jobs:
       - name: Export candidate only after all gates pass
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: pdf-rescue-3.0-review
+          name: pdf-rescue-3.1-review
           path: release/
           if-no-files-found: error
           retention-days: 7
