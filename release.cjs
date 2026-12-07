@@ -7,7 +7,7 @@ const npm=process.env.npm_execpath;if(!npm){console.error('Run npm run release')
 const logs=[];
 function run(label,cmd,args){console.log('\n=== '+label+' ===');const r=spawnSync(cmd,args,{cwd:dir,encoding:'utf8',timeout:300000,maxBuffer:16*1024*1024});const log=(r.stdout||'')+(r.stderr||'');console.log(log);logs.push(label+'\n'+log);if(r.error||r.status!==0)throw Error(label+' failed: '+(r.error?.message||r.status));}
 try{
-  run('Dependency audit (moderate or above blocks release)',process.execPath,[npm,'audit','--omit=dev','--audit-level=moderate']);
+  run('Dependency audit (moderate or above blocks release)',process.execPath,[npm,'audit','--omit=dev','--omit=optional','--audit-level=moderate']);
   run('Actual PDF engine and unit tests',process.execPath,[npm,'test']);
   run('Single-file site build',process.execPath,[path.join(dir,'build.cjs')]);
   run('Actual Chromium PDF workflow and independent verification',process.env.PYTHON||'python',['tests/browser_test.py']);

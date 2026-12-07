@@ -1,6 +1,6 @@
 {
   "name": "pdf-rescue-secure",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "private": true,
   "engines": {
     "node": ">=22"
@@ -12,6 +12,7 @@
     "release": "node release.cjs"
   },
   "dependencies": {
-    "pdf-lib": "1.17.1"
+    "pdf-lib": "1.17.1",
+    "pdfjs-dist": "6.5.438"
   }
 }

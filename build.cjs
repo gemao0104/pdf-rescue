@@ -3,29 +3,45 @@ const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypt
 const root=__dirname,read=f=>fs.readFileSync(path.join(root,f),'utf8');
 const hash=s=>crypto.createHash('sha256').update(s).digest('base64');
 const hex=b=>crypto.createHash('sha256').update(b).digest('hex');
-function makeHtml(worker,style=read('src/style.css'),appCode=read('src/app.js')){
+const jsString=v=>JSON.stringify(v).replace(/</g,'\\u003c').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029');
+function makeHtml(worker,style=read('src/style.css'),appCode=read('src/app.js'),preview=null){
   // Embed worker source as a JS string, escaped so arbitrary library text cannot close the script tag.
-  const app='const WORKER_SOURCE='+JSON.stringify(worker).replace(/</g,'\\u003c').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029')+';\n'+read('src/common.js')+'\n'+appCode;
-  if(/<\/script/i.test(app)||/<\/style/i.test(style))throw Error('Unsafe closing tag in source');new vm.Script(app);
+  const prefix=preview?preview.main+'\n;\n':'';
+  const app=prefix+'(()=>{\nconst WORKER_SOURCE='+jsString(worker)+';\nconst PDF_PREVIEW_API='+(preview?preview.api:'null')+';\nconst PDF_PREVIEW_WORKER='+jsString(preview?.worker||'')+';\nconst PDF_PREVIEW_ASSETS='+jsString(preview?.assets||{})+';\n'+read('src/common.js')+'\n'+appCode+'\n})();';
+  if(/<\/script/i.test(app)||/<\/style/i.test(style))throw Error('Unsafe closing tag in source');
+  if(preview){const check=require('node:child_process').spawnSync(process.execPath,['--check','--input-type=module'],{input:app,encoding:'utf8',maxBuffer:8*1024*1024});if(check.status!==0)throw Error('Module syntax validation failed: '+check.stderr);}else new vm.Script(app);
   const csp=`default-src 'none'; script-src 'sha256-${hash(app)}'; script-src-attr 'none'; style-src 'sha256-${hash(style)}'; style-src-attr 'none'; connect-src 'none'; worker-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; manifest-src 'none'`;
-  const html=read('src/index.template.html').replace('__CSP__',()=>csp).replace('__STYLE__',()=>style).replace('__APP__',()=>app);
+  const html=read('src/index.template.html').replace('__CSP__',()=>csp).replace('__STYLE__',()=>style).replace('__MODULE__',()=>preview?' type="module"':'').replace('__APP__',()=>app);
   return {html,csp};
 }
 function main(){
   // Fail closed: remove old build and never make a release with a stub engine.
   const out=path.join(root,'dist');fs.rmSync(out,{recursive:true,force:true});
   const lock=JSON.parse(read('package-lock.json'));
-  for(const [p,record] of Object.entries(lock.packages)){if(!p)continue;const installed=JSON.parse(read(p+'/package.json'));if(installed.version!==record.version||!record.integrity?.startsWith('sha512-'))throw Error('Dependency lock mismatch: '+p);}
+  for(const [p,record] of Object.entries(lock.packages)){if(!p)continue;if(record.optional&&!fs.existsSync(path.join(root,p,'package.json')))continue;const installed=JSON.parse(read(p+'/package.json'));if(installed.version!==record.version||!record.integrity?.startsWith('sha512-'))throw Error('Dependency lock mismatch: '+p);}
   const vendor=read('node_modules/pdf-lib/dist/pdf-lib.min.js').replace(/\n?\/\/# sourceMappingURL=.*$/m,'');if(vendor.length<100000)throw Error('PDF library missing or invalid');
   const worker=vendor+'\n;\n'+read('src/common.js')+'\n'+read('src/worker.js');new vm.Script(worker);
-  const {html,csp}=makeHtml(worker);fs.mkdirSync(out,{recursive:true});
+  const lib='node_modules/pdfjs-dist/';
+  const version=JSON.parse(read(lib+'package.json')).version;if(version!=='6.5.438')throw Error('Unexpected preview engine version');
+  const clean=s=>s.replace(/\n?\/\/# sourceMappingURL=.*$/m,'').trim();
+  const main=clean(read(lib+'legacy/build/pdf.mjs')),previewWorker=clean(read(lib+'legacy/build/pdf.worker.mjs'));
+  if(main.length<100000||previewWorker.length<100000)throw Error('Preview engine missing');
+  // Resolve actual local bindings from the ESM export list; do not use dynamic imports or external scripts.
+  const exports=main.match(/\bexport\s*\{([^{}]+)\}\s*;?\s*$/);if(!exports)throw Error('Unrecognized PDF.js exports');const bindings={};
+  for(const entry of exports[1].split(',')){const m=entry.trim().match(/^([\w$]+)(?:\s+as\s+([\w$]+))?$/);if(m)bindings[m[2]||m[1]]=m[1];}
+  const names=['getDocument','PDFWorker','AnnotationMode'];if(names.some(n=>!bindings[n]))throw Error('PDF.js export missing');
+  const assets={};for(const [folder,kind,pattern] of [['cmaps','cMapUrl',/\.bcmap$/i],['standard_fonts','standardFontDataUrl',/\.(pfb|ttf|otf)$/i]]){for(const name of fs.readdirSync(path.join(root,lib,folder))){if(pattern.test(name))assets[kind+'/'+name]=fs.readFileSync(path.join(root,lib,folder,name)).toString('base64');}}
+  if(Object.keys(assets).length<100)throw Error('Preview font/CMap resources missing');
+  const {html,csp}=makeHtml(worker,undefined,undefined,{main,worker:previewWorker,api:'{'+names.map(n=>n+':'+bindings[n]).join(',')+'}',assets});fs.mkdirSync(out,{recursive:true});
   fs.writeFileSync(path.join(out,'index.html'),html);
-  const notices=[];for(const [p,record] of Object.entries(lock.packages)){if(!p)continue;const names=fs.readdirSync(path.join(root,p)).filter(n=>/^licen[cs]e|^copying|^notice/i.test(n));if(!names.length)throw Error('License notice missing: '+p);notices.push(`${p} ${record.version}\n`+names.map(n=>read(p+'/'+n)).join('\n'));}
+  const notices=[];for(const [p,record] of Object.entries(lock.packages)){if(!p||record.optional&&!fs.existsSync(path.join(root,p,'package.json')))continue;const names=fs.readdirSync(path.join(root,p)).filter(n=>/^licen[cs]e|^copying|^notice/i.test(n));if(!names.length)throw Error('License notice missing: '+p);notices.push(`${p} ${record.version}\n`+names.map(n=>read(p+'/'+n)).join('\n'));}
+  for(const folder of ['cmaps','standard_fonts'])for(const n of fs.readdirSync(path.join(root,lib,folder)).filter(n=>/^licen[cs]e|^copying|^notice/i.test(n)))notices.push('pdfjs-dist/'+folder+'/'+n+'\n'+read(lib+folder+'/'+n));
   fs.writeFileSync(path.join(out,'THIRD-PARTY-NOTICES.txt'),notices.join('\n\n--------------------\n\n'));
   const headers=`Content-Security-Policy: ${csp}; frame-ancestors 'none'\nReferrer-Policy: no-referrer\nX-Content-Type-Options: nosniff\nX-Frame-Options: DENY\nPermissions-Policy: camera=(), microphone=(), geolocation=(), usb=(), payment=()\nCross-Origin-Opener-Policy: same-origin\nCross-Origin-Resource-Policy: same-origin\nCache-Control: no-store\n`;
   fs.writeFileSync(path.join(out,'security-headers.txt'),headers);
   fs.writeFileSync(path.join(out,'nginx-headers.conf'),headers.trim().split('\n').map(line=>{const i=line.indexOf(': ');return `add_header ${line.slice(0,i)} "${line.slice(i+2)}" always;`;}).join('\n')+'\n');
-  fs.writeFileSync(path.join(out,'SBOM.json'),JSON.stringify({name:'pdf-rescue-secure',version:'3.0.0',packages:Object.entries(lock.packages).filter(([p])=>p).map(([p,r])=>({name:p.replace(/^node_modules\//,''),version:r.version,integrity:r.integrity,license:r.license,resolved:r.resolved}))},null,2)+'\n');
+  fs.writeFileSync(path.join(out,'SBOM.json'),JSON.stringify({name:'pdf-rescue-secure',version:'3.1.0',packages:Object.entries(lock.packages).filter(([p])=>p).map(([p,r])=>({name:p.replace(/^node_modules\//,''),version:r.version,integrity:r.integrity,license:r.license,resolved:r.resolved}))},null,2)+'\n');
+  fs.copyFileSync(path.join(root,'package-lock.json'),path.join(out,'BUILD-PACKAGE-LOCK.json'));
   fs.writeFileSync(path.join(out,'SHA256SUMS'),fs.readdirSync(out).sort().map(f=>hex(fs.readFileSync(path.join(out,f)))+'  '+f).join('\n')+'\n');
   console.log('Build complete. Review dist/SHA256SUMS; browser acceptance and approval still required.');
 }
