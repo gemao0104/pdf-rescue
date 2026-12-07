@@ -1,113 +1,163 @@
-'use strict';
-// PDF_RESCUE_PREVIEW_V31_FILE_FIX
-(()=>{
-  const $=id=>document.getElementById(id), status=(msg,fatal=false)=>{$('status').textContent=msg;$('status').classList.toggle('fatal',fatal);};
-  let pages=[],history=[],sources=[],worker=null,ready=false,busy=false,serial=0,seq=0,pending=null,drag=null,epoch=0;
-  const downloads=new Set();
-  let pageSize=10,viewPage=0,focusId=null;
-  let previewSession=makePreviewSession();
-  function makePreviewSession(){return {gen:0,chain:Promise.resolve(),port:null,workerFailure:null,pdfWorker:null,url:null,doc:null,docId:null,task:null,renderTask:null,closed:false};}
-  function cancelPreview(){const ps=previewSession;ps.gen++;try{ps.renderTask?.cancel();}catch{}return ps.gen;}
-  function disposePreview(){const ps=previewSession;ps.closed=true;cancelPreview();try{ps.port?.terminate();}catch{}try{ps.pdfWorker?.destroy();}catch{}if(ps.url)URL.revokeObjectURL(ps.url);previewSession=makePreviewSession();}
-  function deadline(promise,ms){let t;return Promise.race([promise,new Promise((_,reject)=>{t=setTimeout(()=>reject(Error('預覽逾時')),ms);})]).finally(()=>clearTimeout(t));}
-  class OfflineBinaryFactory{async fetch({kind,filename}){const key=kind+'/'+filename;const data=Object.hasOwn(PDF_PREVIEW_ASSETS,key)?PDF_PREVIEW_ASSETS[key]:null;if(!data)throw Error('內建字型或 CMap 資源缺失');return Uint8Array.from(atob(data),c=>c.charCodeAt(0));}}
-  async function getPreviewDoc(ps,source){
-    if(ps.docId===source.id&&ps.doc)return ps.doc;
-    if(ps.task){await deadline(ps.task.destroy(),5000);ps.task=null;ps.doc=null;ps.docId=null;}
-    if(ps.closed)throw Error('預覽已取消');
-    if(!ps.port){
-      ps.url=URL.createObjectURL(new Blob([PDF_PREVIEW_WORKER],{type:'text/javascript'}));
-      // Keep the renderer isolated; use a classic worker for both HTTP and file:.
-      ps.port=new Worker(ps.url,{type:'classic',name:'pdf-rescue-preview'});
-      ps.workerFailure=new Promise((_,reject)=>{
-        ps.port.addEventListener('error',event=>{event.preventDefault();reject(Error('預覽 Worker 啟動失敗'));},{once:true});
-        ps.port.addEventListener('messageerror',()=>reject(Error('預覽 Worker 訊息失敗')),{once:true});
-      });
-      ps.workerFailure.catch(()=>{}); // The document/page/render awaits observe the rejection.
-      ps.pdfWorker=PDF_PREVIEW_API.PDFWorker.create({port:ps.port});
-    }
-    const data=new Uint8Array(await source.file.arrayBuffer());if(ps.closed)throw Error('預覽已取消');
-    ps.task=PDF_PREVIEW_API.getDocument({data,worker:ps.pdfWorker,enableXfa:false,isEvalSupported:false,useWasm:false,useWorkerFetch:false,disableWorkerRendering:true,disableFontFace:true,useSystemFonts:true,isOffscreenCanvasSupported:false,isImageDecoderSupported:false,enableHWA:false,enableWebGPU:false,maxImageSize:16000000,canvasMaxAreaInBytes:64000000,stopAtErrors:true,cMapUrl:'embedded/',standardFontDataUrl:'embedded/',BinaryDataFactory:OfflineBinaryFactory,verbosity:0});
-    ps.doc=await deadline(Promise.race([ps.task.promise,ps.workerFailure]),15000);ps.docId=source.id;return ps.doc;
-  }
-  function queuePreviews(jobs,gen){
-    const ps=previewSession;if(!jobs.length)return;
-    if(!PDF_PREVIEW_API||!PDF_PREVIEW_WORKER){console.warn('PDF PREVIEW FAILURE: engine not embedded');for(const j of jobs)j.message.textContent='預覽引擎未載入';return;}
-    ps.chain=ps.chain.catch(()=>{}).then(async()=>{
-      for(const {p,canvas,message,large} of jobs){
-        if(ps.closed||gen!==ps.gen)return;
-        let page,stage='source';try{
-          const source=sources.find(x=>x.id===p.doc);if(!source)throw Error('找不到來源');
-          stage='document';const doc=await getPreviewDoc(ps,source);if(ps.closed||gen!==ps.gen)return;
-          stage='page';page=await deadline(Promise.race([doc.getPage(p.index+1),ps.workerFailure]),10000);if(ps.closed||gen!==ps.gen)return;
-          const angle=(p.base+p.rot)%360,v0=page.getViewport({scale:1,rotation:angle});
-          if(!Number.isFinite(v0.width)||!Number.isFinite(v0.height)||v0.width<=0||v0.height<=0)throw Error('頁面大小異常');
-          const bound=large?1500:280,scale=Math.min(bound/v0.width,bound/v0.height,large?4:2);
-          const viewport=page.getViewport({scale,rotation:angle});canvas.width=Math.max(1,Math.ceil(viewport.width));canvas.height=Math.max(1,Math.ceil(viewport.height));
-          stage='render';const task=page.render({canvas,canvasContext:canvas.getContext('2d',{alpha:false}),viewport,annotationMode:PDF_PREVIEW_API.AnnotationMode.DISABLE,background:'#ffffff'});ps.renderTask=task;
-          await deadline(Promise.race([task.promise,ps.workerFailure]),12000);if(ps.closed||gen!==ps.gen)return;
-          canvas.hidden=false;canvas.dataset.rendered='true';message.hidden=true;
-        }catch(e){if(ps.closed||gen!==ps.gen)return;const type=String(e?.name||'Error').replace(/[^a-zA-Z0-9_]/g,'').slice(0,60);const code=e?.message==='預覽逾時'?'TIMEOUT':e?.message==='內建字型或 CMap 資源缺失'?'ASSET_MISSING':e?.message==='預覽 Worker 啟動失敗'?'WORKER_START_FAILED':e?.message==='預覽 Worker 訊息失敗'?'WORKER_MESSAGE_FAILED':type;console.warn('PDF PREVIEW FAILURE: stage='+stage+' code='+code);message.textContent='無法完整預覽此頁（'+stage+'/'+code+'）；請用核准的 PDF 閱讀器核對';message.classList.add('preview-error');canvas.width=0;canvas.height=0;if(e?.message==='預覽逾時'||code==='WORKER_START_FAILED'||code==='WORKER_MESSAGE_FAILED'||!ps.doc){for(const j of jobs)if(j.canvas.dataset.rendered!=='true'){j.message.textContent='預覽已中止（'+code+'），可按重新預覽重試';j.message.classList.add('preview-error');}disposePreview();return;}}
-        finally{ps.renderTask=null;try{page?.cleanup();}catch{}}
-      }
-    });
-  }
-  function movePage(id,insert){const from=pages.findIndex(p=>p.id===id);if(from<0)return;const dest=Math.max(0,Math.min(pages.length-1,insert-(from<insert?1:0)));if(dest===from)return;edit(()=>{const [p]=pages.splice(from,1);pages.splice(dest,0,p);viewPage=Math.floor(dest/pageSize);});}
-  function changeView(delta){if(!canEdit())return;if(focusId!==null){const i=pages.findIndex(p=>p.id===focusId)+delta;if(i>=0&&i<pages.length){focusId=pages[i].id;viewPage=Math.floor(i/pageSize);}}else viewPage+=delta;render();}
-  function toggleFocus(id){if(!canEdit())return;focusId=focusId===id?null:id;viewPage=Math.floor(Math.max(0,pages.findIndex(p=>p.id===id))/pageSize);render();}
 
-  const canEdit=()=>ready&&!busy;
-  function clearDownloads(){for(const u of downloads)URL.revokeObjectURL(u);downloads.clear();}
-  function render(){
-    const s=pages.filter(p=>p.sel).length;$('count').textContent=`${sources.length} 份來源 · ${pages.length} 頁 · 已選 ${s} 頁`;
-    const gen=cancelPreview(),jobs=[];const totalGroups=Math.max(1,Math.ceil(pages.length/pageSize));viewPage=Math.max(0,Math.min(viewPage,totalGroups-1));if(!pages.some(p=>p.id===focusId))focusId=null;const focused=focusId!==null;const fi=focused?pages.findIndex(p=>p.id===focusId):-1;
-    const start=focused?fi:viewPage*pageSize,end=focused?fi+1:Math.min(pages.length,start+pageSize);
-    $('viewCount').textContent=pages.length?(focused?`第 ${fi+1} / ${pages.length} 頁`:`${start+1}–${end} / ${pages.length} 頁`):'0 頁';
-    $('pageSize').disabled=!canEdit()||focused;$('viewBack').hidden=!focused;$('viewBack').disabled=!canEdit();$('retryPreview').disabled=!canEdit()||!pages.length;
-    $('viewPrev').textContent=focused?'‹ 上一頁':'‹ 上一組';$('viewNext').textContent=focused?'下一頁 ›':'下一組 ›';$('viewPrev').disabled=!canEdit()||(focused?fi===0:viewPage===0);$('viewNext').disabled=!canEdit()||(focused?fi===pages.length-1:viewPage===totalGroups-1);
-    $('crossDrop').hidden=focused||totalGroups<2;$('dropPrev').classList.toggle('unavailable',viewPage===0);$('dropNext').classList.toggle('unavailable',viewPage===totalGroups-1);
-    const r=$('pages'),reusable=new Map();for(const card of r.querySelectorAll('.page')){const cv=card.querySelector('canvas');if(cv?.dataset.rendered==='true')reusable.set(card.dataset.pageId,cv);else if(cv){cv.width=0;cv.height=0;}}r.classList.toggle('focus',focused);r.replaceChildren();if(!pages.length){const empty=document.createElement('div');empty.className='empty';empty.textContent='文件加入後，頁面將出現在這裡。';r.append(empty);}
-    pages.slice(start,end).forEach((p,local)=>{const i=start+local;const el=document.createElement('article');el.className='page'+(p.sel?' selected':'');el.draggable=canEdit()&&!focused;el.dataset.pageId=String(p.id);
-      el.addEventListener('dragstart',e=>{if(!canEdit()||focused){e.preventDefault();return;}drag=p.id;el.classList.add('dragging');e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',String(p.id));});
-      const after=e=>e.clientX>el.getBoundingClientRect().left+el.getBoundingClientRect().width/2;
-      const clear=()=>el.classList.remove('drop-before','drop-after','dragging');el.addEventListener('dragend',()=>{drag=null;clear();for(const x of document.querySelectorAll('.drop-before,.drop-after,.dropgroup.over'))x.classList.remove('drop-before','drop-after','over');});el.addEventListener('dragleave',e=>{if(!el.contains(e.relatedTarget))clear();});el.addEventListener('dragover',e=>{if(drag!==null&&drag!==p.id&&canEdit()){e.preventDefault();e.dataTransfer.dropEffect='move';el.classList.toggle('drop-after',after(e));el.classList.toggle('drop-before',!after(e));}});el.addEventListener('drop',e=>{if(drag===null||!canEdit())return;e.preventDefault();const id=drag;drag=null;clear();if(id!==p.id)movePage(id,i+(after(e)?1:0));});
-      const label=document.createElement('label'),cb=document.createElement('input');cb.type='checkbox';cb.checked=p.sel;cb.disabled=!canEdit();cb.addEventListener('change',()=>{if(canEdit()){p.sel=cb.checked;render();}});label.append(cb,` 第 ${i+1} 頁`);
-      const paper=document.createElement('div');paper.className='paper';paper.title=focused?'雙擊返回縮圖':'雙擊放大檢視';paper.tabIndex=0;paper.setAttribute('role','button');paper.setAttribute('aria-label',focused?'返回縮圖':`放大檢視第 ${i+1} 頁`);paper.addEventListener('dblclick',()=>toggleFocus(p.id));paper.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggleFocus(p.id);}});
-      const key=`${p.base+p.rot}:${focused}`;let canvas=reusable.get(String(p.id));if(canvas?.dataset.previewKey===key){reusable.delete(String(p.id));}else{canvas=document.createElement('canvas');canvas.hidden=true;canvas.width=0;canvas.height=0;canvas.dataset.previewKey=key;}canvas.setAttribute('aria-label',`工作區第 ${i+1} 頁預覽`);const message=document.createElement('span');message.className='preview-message';message.textContent=busy?'處理中…':'載入預覽中…';const rot=document.createElement('small');rot.textContent=`${(p.base+p.rot)%360}°`;if(canvas.dataset.rendered==='true')message.hidden=true;paper.append(canvas,message,rot);if(!busy&&canvas.dataset.rendered!=='true')jobs.push({p,canvas,message,large:focused});
-      const name=document.createElement('div');name.className='name';name.textContent=p.name;name.title=p.name;const row=document.createElement('div');row.className='actions';
-      for(const [text,title,disabled,fn] of [['←','向前移動',i===0,()=>{[pages[i-1],pages[i]]=[pages[i],pages[i-1]];}],['→','向後移動',i===pages.length-1,()=>{[pages[i+1],pages[i]]=[pages[i],pages[i+1]];}],['↻','旋轉 90 度',false,()=>{p.rot=(p.rot+90)%360;}],['×','刪除此頁',false,()=>pages.splice(i,1)]]){const b=document.createElement('button');b.type='button';b.textContent=text;b.title=title;b.setAttribute('aria-label',`${title}：工作區第 ${i+1} 頁`);b.disabled=disabled||!canEdit();b.addEventListener('click',()=>edit(fn));row.append(b);}
-      el.append(label,paper,name,row);r.append(el);
-    });
-    for(const id of ['pick','files','filename','chunk'])$(id).disabled=!canEdit();
-    for(const id of ['all','none','reverse','range','selectRange','merge','split'])$(id).disabled=!canEdit()||!pages.length;
-    for(const id of ['rotate','remove','extract'])$(id).disabled=!canEdit()||!s;
-    $('undo').disabled=!canEdit()||!history.length;$('reset').disabled=!worker&&!sources.length;for(const cv of reusable.values()){cv.width=0;cv.height=0;}queuePreviews(jobs,gen);
-  }
-  function edit(fn){if(!canEdit())return;history.push(pages.map(p=>({...p})));if(history.length>30)history.shift();fn();render();}
-  function stop(reason){disposePreview();viewPage=0;focusId=null;epoch++;ready=false;busy=false;drag=null;if(worker)worker.terminate();worker=null;if(pending){clearTimeout(pending.timer);pending.reject(Error('處理已中止'));pending=null;}pages=[];history=[];sources=[];clearDownloads();$('files').value='';$('range').value='';$('filename').value='整理完成';$('chunk').value='1';render();if(reason)status(reason,true);}
-  function call(op,args={},timeout=20000,transfer=[]){return new Promise((resolve,reject)=>{if(!worker||pending){reject(Error('處理引擎未就緒'));return;}const req=++serial;const timer=setTimeout(()=>stop('處理逾時，已終止 Worker 並清空所有文件。請重新整理網頁後重試。'),timeout);pending={req,resolve,reject,timer};try{worker.postMessage({req,op,...args},transfer);}catch{clearTimeout(timer);pending=null;reject(Error('無法啟動處理'));}});}
-  async function start(){
-    if(window.top!==window.self){status('此工具不得在嵌入式頁框中執行。',true);return;}if(!WORKER_SOURCE){status('PDF 引擎尚未建置。此預覽版不能匯入或輸出文件。',true);return;}
-    const token=epoch;let url;try{url=URL.createObjectURL(new Blob([WORKER_SOURCE],{type:'text/javascript'}));worker=new Worker(url,{name:'pdf-rescue-engine'});worker.onmessage=({data})=>{if(token!==epoch||!pending||data.req!==pending.req)return;const p=pending;pending=null;clearTimeout(p.timer);if(data.ok)p.resolve(data.result);else p.reject(Error(data.error||'處理失敗'));};worker.onerror=e=>{e.preventDefault();if(token===epoch)stop('PDF 引擎異常，工作區已清空。請重新整理網頁。');};await call('ping',{},10000);if(token!==epoch)return;ready=true;status('處理引擎就緒。請先使用非敏感測試文件。');}catch{if(token===epoch)stop('處理引擎無法啟動，已停止匯入。');}finally{if(url)URL.revokeObjectURL(url);if(token===epoch)render();}
-  }
-  async function add(files){if(!canEdit()||!files.length)return;const token=epoch;busy=true;render();let count=0,errors=[];try{if(files.length>LIMIT.files){status('單次最多選取 50 份文件。');return;}
-    for(const f of files){if(token!==epoch)return;const label=f.name.slice(0,160);status(`正在檢查第 ${count+errors.length+1} 份文件…`);try{if(f.size>LIMIT.file||sources.length>=LIMIT.files||sources.reduce((a,b)=>a+b.size,0)+f.size>LIMIT.total)throw Error('檔案數量或容量超限');const bytes=await f.arrayBuffer();if(token!==epoch)return;if(!hasHeader(new Uint8Array(bytes)))throw Error('檔案不是支援的 PDF');const id=++seq;const result=await call('add',{id,bytes},20000,[bytes]);if(token!==epoch)return;sources.push({id,size:f.size,file:f});history=[];for(let i=0;i<result.n;i++)pages.push({id:++seq,doc:id,index:i,name:label,base:result.rotations[i],rot:0,sel:false});count++;}catch(e){if(token!==epoch)return;errors.push(`${label}：${e.message}`);}}
-    status(`成功加入 ${count} 份文件。${errors.length?'\n未加入：\n'+errors.join('\n'):''}`);
-    }finally{if(token===epoch){busy=false;render();}}
-  }
-  function download(blob,name){const u=URL.createObjectURL(blob);downloads.add(u);const a=document.createElement('a');a.href=u;a.download=name;a.rel='noopener noreferrer';document.body.append(a);a.click();a.remove();setTimeout(()=>{URL.revokeObjectURL(u);downloads.delete(u);},60000);}
-  async function output(mode){if(!canEdit())return;const selected=pages.filter(p=>p.sel),items=(mode==='merge'?pages:mode==='extract'?selected:selected.length?selected:pages).map(({doc,index,rot})=>({doc,index,rot}));if(!items.length)return;const chunk=Number($('chunk').value);if(mode==='split'&&(!Number.isInteger(chunk)||chunk<1||chunk>LIMIT.pages)){status('每份頁數必須是 1 至 300 的整數。');return;}const token=epoch,name=safeName($('filename').value);busy=true;render();status('正在本機處理文件…');try{const result=await call(mode==='split'?'split':'build',{items,chunk},60000);if(token!==epoch)return;const blob=mode==='split'?result:new Blob([result],{type:'application/pdf'});if(!(blob instanceof Blob)||blob.size>LIMIT.output)throw Error('輸出資料超限或格式異常');download(blob,name+(mode==='split'?'.zip':'.pdf'));status('已建立下載檔案。請確認頁數、順序、版面及內容。');}catch(e){if(token===epoch)status(e.message,true);}finally{if(token===epoch){busy=false;render();}}}
-  $('pick').addEventListener('click',()=>$('files').click());$('files').addEventListener('change',e=>{const f=[...e.target.files];e.target.value='';void add(f);});
-  // Cancel browser navigation for file drops outside the import zone as well.
-  window.addEventListener('dragover',e=>{if(Array.from(e.dataTransfer?.types||[]).includes('Files'))e.preventDefault();});window.addEventListener('drop',e=>{if(Array.from(e.dataTransfer?.types||[]).includes('Files'))e.preventDefault();});
-  $('drop').addEventListener('dragover',e=>{e.preventDefault();if(canEdit())$('drop').classList.add('over');});$('drop').addEventListener('dragleave',()=>$('drop').classList.remove('over'));$('drop').addEventListener('drop',e=>{e.preventDefault();$('drop').classList.remove('over');void add([...e.dataTransfer.files]);});
-  $('pageSize').onchange=()=>{const old=viewPage*pageSize;const n=Number($('pageSize').value);if([10,20,30,50].includes(n)){pageSize=n;viewPage=Math.floor(old/n);render();}};
-  $('viewPrev').onclick=()=>changeView(-1);$('viewNext').onclick=()=>changeView(1);$('viewBack').onclick=()=>{focusId=null;render();};$('retryPreview').onclick=()=>{disposePreview();render();};
-  for(const [id,delta] of [['dropPrev',-1],['dropNext',1]]){const el=$(id);el.addEventListener('dragover',e=>{if(drag!==null&&canEdit()&&!el.classList.contains('unavailable')){e.preventDefault();el.classList.add('over');}});el.addEventListener('dragleave',()=>el.classList.remove('over'));el.addEventListener('drop',e=>{el.classList.remove('over');if(drag===null||!canEdit()||el.classList.contains('unavailable'))return;e.preventDefault();const d=drag;drag=null;movePage(d,delta<0?viewPage*pageSize-1:(viewPage+1)*pageSize+1);});}
-  $('all').onclick=()=>{if(canEdit()){pages.forEach(p=>p.sel=true);render();}};$('none').onclick=()=>{if(canEdit()){pages.forEach(p=>p.sel=false);render();}};
-  $('selectRange').onclick=()=>{if(!canEdit())return;try{const set=parseRange($('range').value,pages.length);pages.forEach((p,i)=>p.sel=set.has(i));render();status(`已選取 ${set.size} 頁。`);}catch(e){status(e.message);}};
-  $('reverse').onclick=()=>edit(()=>pages.reverse());$('rotate').onclick=()=>edit(()=>pages.filter(p=>p.sel).forEach(p=>{p.rot=(p.rot+90)%360;}));$('remove').onclick=()=>edit(()=>{pages=pages.filter(p=>!p.sel);});$('undo').onclick=()=>{if(canEdit()&&history.length){pages=history.pop();render();}};
-  $('reset').onclick=()=>{if(!confirm('清空所有文件、頁面及復原紀錄？已下載的檔案不會刪除。'))return;stop();status('工作區已清空。');void start();};for(const mode of ['merge','extract','split'])$(mode).onclick=()=>void output(mode);
-  window.addEventListener('pagehide',()=>stop());window.addEventListener('pageshow',e=>{if(e.persisted){stop();void start();}});
-  render();void start();
-})();
+
+v31-file-build-fix.txt
+文件
+
+v31-file-app-fix.txt
+文件
+
+v31-file-browser-test.txt
+文件
+
+貼上的文字 (1)(20261207-162133).txt
+文件
+
+處理時間為 18s
+這次的問題找到了，而且不用再修改 PDF 引擎。
+
+你應該是不小心把 app.js 的 JavaScript 程式碼貼進了 browser_test.py。
+
+小 G 剛才逐行比對了上一輪提供的修正檔，確認錯誤紀錄中的第 50 行，與 app.js 的第 50 行完全一致。
+
+因此 Python 嘗試執行 JavaScript，才會出現：
+
+SyntaxError: invalid decimal literal
+這次只需要修正一個檔案
+browser_test.py
+
+已重新確認內容及 Python 語法，共 165 行
+ 語法檢查通過
+
+下載正確的 browser_test.py⁠
+
+下載後用記事本開啟，複製全部內容並覆蓋 GitHub 上的 tests/browser_test.py。
+
+正確的程式碼開頭應該長這樣：
+
+"""Actual Chromium tests. --fixture tests UI protocol only; default requires real dist."""
+import argparse, contextlib, hashlib, http.server, io, json, os, pathlib, subprocess, tempfile, threading, zipfile
+from playwright.sync_api import sync_playwright, expect
+from pypdf import PdfReader, PdfWriter
+
+確認無誤後，提交並重新執行 Actions。
+
+目前的建置進度
+相依套件安裝
+通過
+漏洞掃描（0 個已知漏洞）
+通過
+PDF 引擎及單元測試（8/8）
+通過
+HTML 網站封裝
+通過
+瀏覽器測試程式
+語法錯誤
+網站模式預覽測試
+尚未執行
+本機 HTML 預覽測試
+尚未執行
+其他檔案全部不要動。 這次只是測試檔案的內容放錯了，尚未真正執行新版預覽測試，所以也還不能判斷上一輪的 Worker 修正是否成功。
+
+
+browser_test.py
+程式碼
+
+
+
+
+"""Actual Chromium tests. --fixture tests UI protocol only; default requires real dist."""
+import argparse, contextlib, hashlib, http.server, io, json, os, pathlib, subprocess, tempfile, threading, zipfile
+from playwright.sync_api import sync_playwright, expect
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import NameObject, DictionaryObject, DecodedStreamObject
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+p=argparse.ArgumentParser(); p.add_argument('--fixture',action='store_true'); p.add_argument('--screenshot'); a=p.parse_args()
+def pdf(sizes, encrypted=False):
+    out=io.BytesIO(); w=PdfWriter()
+    for width,height,rotation in sizes:
+        page=w.add_blank_page(width,height)
+        if rotation: page.rotate(rotation)
+        page[NameObject('/Resources')]=DictionaryObject({NameObject('/Font'):DictionaryObject({NameObject('/F1'):DictionaryObject({NameObject('/Type'):NameObject('/Font'),NameObject('/Subtype'):NameObject('/Type1'),NameObject('/BaseFont'):NameObject('/Helvetica')})})})
+        stream=DecodedStreamObject();stream.set_data(f'BT /F1 12 Tf 20 40 Td (TEST PAGE {width}) Tj ET 20 20 80 10 re S'.encode());page[NameObject('/Contents')]=w._add_object(stream)
+    if encrypted: w.encrypt('test-password')
+    w.write(out); return out.getvalue()
+first=pdf([(210,310,0),(220,320,90)]); second=pdf([(230,330,0)]); locked=pdf([(210,310,0)],True)
+if a.fixture:
+    # This worker is deliberately NOT a PDF parser. It tests UI state and download plumbing only.
+    fixture='''let n=0;onmessage=({data:m})=>{let result;switch(m.op){case 'ping':result=true;break;case 'add':n++;result=n===1?{n:2,rotations:[0,90]}:{n:1,rotations:[0]};break;case 'build':result=new Uint8Array([37,80,68,70,45,49,46,55]);break;case 'split':result=new Blob(['test-only'],{type:'application/zip'});break;}postMessage({req:m.req,ok:true,result});};'''
+    code="const {makeHtml}=require('./build.cjs');console.log(JSON.stringify(makeHtml(process.argv[1])));"
+    built=json.loads(subprocess.check_output(['node','-e',code,fixture],cwd=ROOT)); html=built['html'].encode(); headers={'Content-Security-Policy':built['csp']+"; frame-ancestors 'none'",'Cache-Control':'no-store','X-Frame-Options':'DENY','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'}
+    missing=json.loads(subprocess.check_output(['node','-e',"console.log(JSON.stringify(require('./build.cjs').makeHtml('')));"],cwd=ROOT))
+else:
+    html=(ROOT/'dist/index.html').read_bytes();headers=dict(line.split(': ',1) for line in (ROOT/'dist/security-headers.txt').read_text().splitlines());missing=None
+requests=[]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        requests.append(self.path)
+        if self.path=='/': body=html; hs=headers
+        elif self.path=='/missing' and missing: body=missing['html'].encode();hs={'Content-Security-Policy':missing['csp']}
+        else: self.send_error(404);return
+        self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8')
+        for key,val in hs.items(): self.send_header(key,val)
+        self.end_headers();self.wfile.write(body)
+    def log_message(self,*args): pass
+server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=server.serve_forever,daemon=True).start();url=f'http://127.0.0.1:{server.server_port}'
+checks=[]
+def ok(name): checks.append(name);print('PASS:',name,flush=True)
+try:
+  with sync_playwright() as pw:
+    exe=os.getenv('CHROMIUM_PATH') or ('/usr/bin/chromium' if pathlib.Path('/usr/bin/chromium').exists() else None)
+    browser=pw.chromium.launch(executable_path=exe,headless=True,args=['--no-sandbox'] if getattr(os,'getuid',lambda:1)()==0 else [])
+    ctx=browser.new_context(accept_downloads=True,viewport={'width':1160,'height':920})
+    page=ctx.new_page(); errors=[]
+    # Diagnostic output is limited to synthetic test data and browser errors.
+    def on_error(e):
+        errors.append(str(e)); print('BROWSER PAGE ERROR:',str(e)[:2500],flush=True)
+    def on_console(msg):
+        if msg.type in ('error','warning'):
+            print('BROWSER CONSOLE '+msg.type.upper()+':',msg.text[:2500],flush=True)
+    page.on('pageerror',on_error); page.on('console',on_console)
+    page.on('requestfailed',lambda r:print('BROWSER REQUEST FAILED:',r.url[:400],str(r.failure)[:300],flush=True))
+    page.on('worker',lambda w:print('BROWSER WORKER CREATED:',w.url[:200],flush=True))
+    page.add_init_script("""document.addEventListener('securitypolicyviolation', e => console.error('CSP VIOLATION: '+e.effectiveDirective+' blocked='+e.blockedURI+' line='+e.lineNumber));""")
+    page.goto(url)
+    try:
+        expect(page.locator('#status')).to_contain_text('處理引擎就緒。',timeout=15000)
+    except Exception:
+        # Compare the parsed script text against the policy without logging the vendor code.
+        import base64, re
+        print('STARTUP DIAGNOSTIC: browser version:',browser.version,flush=True)
+        print('STARTUP DIAGNOSTIC: status:',page.locator('#status').inner_text(),flush=True)
+        policy=headers.get('Content-Security-Policy','')
+        expected=set(re.findall(r"sha256-([A-Za-z0-9+/=]+)",policy))
+        for i,script in enumerate(page.locator('script').all()):
+            text=script.text_content() or ''
+            digest=base64.b64encode(hashlib.sha256(text.encode('utf-8')).digest()).decode('ascii')
+            print('SCRIPT',i,'type=',script.get_attribute('type'),'length=',len(text),'sha256=',digest,'matches CSP=',digest in expected,flush=True)
+        print('STARTUP DIAGNOSTIC: page errors:',repr(errors)[:4000],flush=True)
+        raise
+    ok('Worker startup and UI initialization')
+    # Verify CSP controls while networking is enabled. No request to these paths should reach server.
+    result=page.evaluate('''async () => {const blocked=[];const violations=[];document.addEventListener('securitypolicyviolation',e=>violations.push(e.effectiveDirective));for(const u of ['/forbidden-fetch','https://example.invalid/forbidden-fetch']){try{await fetch(u);blocked.push(false);}catch{blocked.push(true);}}window.cspProbe=0;const s=document.createElement('script');s.textContent='window.cspProbe=1';document.body.append(s);s.remove();const wURL=URL.createObjectURL(new Blob([`let observed=false;self.addEventListener('securitypolicyviolation',e=>{if(e.effectiveDirective==='connect-src')observed=true});fetch(${JSON.stringify(location.origin+'/worker-forbidden')}).catch(()=>{}).finally(()=>setTimeout(()=>postMessage(observed),200))`],{type:'text/javascript'}));const worker=new Worker(wURL);const wb=await new Promise((r,j)=>{worker.onmessage=e=>r(e.data);worker.onerror=j;});worker.terminate();URL.revokeObjectURL(wURL);await new Promise(r=>setTimeout(r,150));return {blocked,inline:window.cspProbe===0,worker:wb,csp:violations.includes('connect-src')&&violations.includes('script-src-elem')};}''')
+    assert result=={'blocked':[True,True],'inline':True,'worker':True,'csp':True},result;assert not any('forbidden' in x for x in requests),requests;ok('CSP blocks same-origin and cross-origin fetch, injected script and blob-worker fetch')
+    ctx.set_offline(True)
+    page.locator('#files').set_input_files([{'name':'測試A.pdf','mimeType':'application/pdf','buffer':first},{'name':'<img onerror=alert(1)>.pdf','mimeType':'application/pdf','buffer':second}]);expect(page.locator('.page')).to_have_count(3,timeout=15000);assert page.locator('.name').last.inner_text()=='<img onerror=alert(1)>.pdf';assert page.locator('.page img').count()==0;ok('Offline import flow and filename rendered as text')
+    if not a.fixture:
+        expect(page.locator('canvas[data-rendered="true"]')).to_have_count(3,timeout=90000)
+        assert page.locator('.page canvas').first.evaluate("c=>{const d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;return Array.from(d).some((x,i)=>i%4!==3&&x<180)}")
+        page.locator('.paper').first.dblclick();expect(page.locator('.page')).to_have_count(1);expect(page.locator('canvas[data-rendered="true"]')).to_have_count(1,timeout=30000);assert page.locator('canvas').evaluate('c=>Math.max(c.width,c.height)')>280
+        page.locator('.paper').first.dblclick();expect(page.locator('.page')).to_have_count(3);expect(page.locator('canvas[data-rendered="true"]')).to_have_count(3,timeout=90000)
+        ok('Real offline PDF thumbnails and double-click high-resolution preview')
+    if a.screenshot: page.screenshot(path=a.screenshot,full_page=True)
+    page.locator('.page').nth(2).drag_to(page.locator('.page').first,target_position={'x':8,'y':50});assert page.locator('.name').first.inner_text().startswith('<img');page.locator('#range').fill('2');page.locator('#selectRange').click();page.locator('#rotate').click();assert page.locator('.page').nth(1).locator('.paper small').inner_text()=='90°';page.locator('#undo').click();assert page.locator('.page').nth(1).locator('.paper small').inner_text()=='0°';page.locator('#rotate').click();ok('Ordering, range selection, rotation, undo')
+    # Use original rotation in the third page. Select page 3 and remove/undo to verify UI.
+    page.locator('#range').fill('3');page.locator('#selectRange').click();page.locator('#remove').click();assert page.locator('.page').count()==2;page.locator('#undo').click();assert page.locator('.page').count()==3;ok('Delete and undo')
+    page.locator('#filename').fill('CON.pdf')
+    with page.expect_download() as d: page.locator('#merge').click()
+    download=d.value;assert download.suggested_filename=='整理完成.pdf';merged=pathlib.Path(download.path()).read_bytes()
+    if not a.fixture:
+        rd=PdfReader(io.BytesIO(merged));assert [(int(x.mediabox.width),int(x.mediabox.height),x.rotation) for x in rd.pages]==[(230,330,0),(210,310,90),(220,320,90)];assert [x.extract_text().strip() for x in rd.pages]==['TEST PAGE 230','TEST PAGE 210','TEST PAGE 220']
+    ok('Offline merge download'+(' (fixture only)' if a.fixture else ' and independent PDF verification'))
+    page.locator('#range').fill('2-3');page.locator('#selectRange').click()
+    with page.expect_download() as d: page.locator('#extract').click()
+    if not a.fixture: assert len(PdfReader(d.value.path()).pages)==2
