@@ -6,6 +6,10 @@ const hex=b=>crypto.createHash('sha256').update(b).digest('hex');
 const jsString=v=>JSON.stringify(v).replace(/</g,'\\u003c').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029');
 function makeHtml(worker,style=read('src/style.css'),appCode=read('src/app.js'),preview=null){
   // Embed worker source as a JS string, escaped so arbitrary library text cannot close the script tag.
+  if(preview){
+    if(!appCode.includes('PDF_RESCUE_PREVIEW_V31_FIX2')||!appCode.includes('queuePreviews')||!appCode.includes("document.createElement('canvas')"))throw Error('Preview UI mismatch: replace src/app.js with v3.1 preview fix 2');
+    if(!style.includes('PDF_RESCUE_PREVIEW_V31_FIX2')||!style.includes('.paper canvas'))throw Error('Preview CSS mismatch: replace src/style.css with v3.1 preview fix 2');
+  }
   const prefix=preview?preview.main+'\n;\n':'';
   const app=prefix+'(()=>{\nconst WORKER_SOURCE='+jsString(worker)+';\nconst PDF_PREVIEW_API='+(preview?preview.api:'null')+';\nconst PDF_PREVIEW_WORKER='+jsString(preview?.worker||'')+';\nconst PDF_PREVIEW_ASSETS='+jsString(preview?.assets||{})+';\n'+read('src/common.js')+'\n'+appCode+'\n})();';
   if(/<\/script/i.test(app)||/<\/style/i.test(style))throw Error('Unsafe closing tag in source');
