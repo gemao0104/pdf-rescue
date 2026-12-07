@@ -41,14 +41,48 @@ try:
   with sync_playwright() as pw:
     exe=os.getenv('CHROMIUM_PATH') or ('/usr/bin/chromium' if pathlib.Path('/usr/bin/chromium').exists() else None)
     browser=pw.chromium.launch(executable_path=exe,headless=True,args=['--no-sandbox'] if getattr(os,'getuid',lambda:1)()==0 else [])
-    ctx=browser.new_context(accept_downloads=True,viewport={'width':1160,'height':920});page=ctx.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)));page.goto(url);expect(page.locator('#status')).to_contain_text('處理引擎就緒。',timeout=15000);ok('Worker startup and UI initialization')
+    ctx=browser.new_context(accept_downloads=True,viewport={'width':1160,'height':920})
+    page=ctx.new_page(); errors=[]
+    # Diagnostic output is limited to synthetic test data and browser errors.
+    def on_error(e):
+        errors.append(str(e)); print('BROWSER PAGE ERROR:',str(e)[:2500],flush=True)
+    def on_console(msg):
+        if msg.type in ('error','warning'):
+            print('BROWSER CONSOLE '+msg.type.upper()+':',msg.text[:2500],flush=True)
+    page.on('pageerror',on_error); page.on('console',on_console)
+    page.on('requestfailed',lambda r:print('BROWSER REQUEST FAILED:',r.url[:400],str(r.failure)[:300],flush=True))
+    page.on('worker',lambda w:print('BROWSER WORKER CREATED:',w.url[:200],flush=True))
+    page.add_init_script("""document.addEventListener('securitypolicyviolation', e => console.error('CSP VIOLATION: '+e.effectiveDirective+' blocked='+e.blockedURI+' line='+e.lineNumber));""")
+    page.goto(url)
+    try:
+        expect(page.locator('#status')).to_contain_text('處理引擎就緒。',timeout=15000)
+    except Exception:
+        # Compare the parsed script text against the policy without logging the vendor code.
+        import base64, re
+        print('STARTUP DIAGNOSTIC: browser version:',browser.version,flush=True)
+        print('STARTUP DIAGNOSTIC: status:',page.locator('#status').inner_text(),flush=True)
+        policy=headers.get('Content-Security-Policy','')
+        expected=set(re.findall(r"sha256-([A-Za-z0-9+/=]+)",policy))
+        for i,script in enumerate(page.locator('script').all()):
+            text=script.text_content() or ''
+            digest=base64.b64encode(hashlib.sha256(text.encode('utf-8')).digest()).decode('ascii')
+            print('SCRIPT',i,'type=',script.get_attribute('type'),'length=',len(text),'sha256=',digest,'matches CSP=',digest in expected,flush=True)
+        print('STARTUP DIAGNOSTIC: page errors:',repr(errors)[:4000],flush=True)
+        raise
+    ok('Worker startup and UI initialization')
     # Verify CSP controls while networking is enabled. No request to these paths should reach server.
     result=page.evaluate('''async () => {const blocked=[];const violations=[];document.addEventListener('securitypolicyviolation',e=>violations.push(e.effectiveDirective));for(const u of ['/forbidden-fetch','https://example.invalid/forbidden-fetch']){try{await fetch(u);blocked.push(false);}catch{blocked.push(true);}}window.cspProbe=0;const s=document.createElement('script');s.textContent='window.cspProbe=1';document.body.append(s);s.remove();const wURL=URL.createObjectURL(new Blob([`let observed=false;self.addEventListener('securitypolicyviolation',e=>{if(e.effectiveDirective==='connect-src')observed=true});fetch(${JSON.stringify(location.origin+'/worker-forbidden')}).catch(()=>{}).finally(()=>setTimeout(()=>postMessage(observed),200))`],{type:'text/javascript'}));const worker=new Worker(wURL);const wb=await new Promise((r,j)=>{worker.onmessage=e=>r(e.data);worker.onerror=j;});worker.terminate();URL.revokeObjectURL(wURL);await new Promise(r=>setTimeout(r,150));return {blocked,inline:window.cspProbe===0,worker:wb,csp:violations.includes('connect-src')&&violations.includes('script-src-elem')};}''')
     assert result=={'blocked':[True,True],'inline':True,'worker':True,'csp':True},result;assert not any('forbidden' in x for x in requests),requests;ok('CSP blocks same-origin and cross-origin fetch, injected script and blob-worker fetch')
     ctx.set_offline(True)
     page.locator('#files').set_input_files([{'name':'測試A.pdf','mimeType':'application/pdf','buffer':first},{'name':'<img onerror=alert(1)>.pdf','mimeType':'application/pdf','buffer':second}]);expect(page.locator('.page')).to_have_count(3,timeout=15000);assert page.locator('.name').last.inner_text()=='<img onerror=alert(1)>.pdf';assert page.locator('.page img').count()==0;ok('Offline import flow and filename rendered as text')
+    if not a.fixture:
+        expect(page.locator('canvas[data-rendered="true"]')).to_have_count(3,timeout=90000)
+        assert page.locator('.page canvas').first.evaluate("c=>{const d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;return Array.from(d).some((x,i)=>i%4!==3&&x<180)}")
+        page.locator('.paper').first.dblclick();expect(page.locator('.page')).to_have_count(1);expect(page.locator('canvas[data-rendered="true"]')).to_have_count(1,timeout=30000);assert page.locator('canvas').evaluate('c=>Math.max(c.width,c.height)')>280
+        page.locator('.paper').first.dblclick();expect(page.locator('.page')).to_have_count(3);expect(page.locator('canvas[data-rendered="true"]')).to_have_count(3,timeout=90000)
+        ok('Real offline PDF thumbnails and double-click high-resolution preview')
     if a.screenshot: page.screenshot(path=a.screenshot,full_page=True)
-    page.locator('.page').nth(2).get_by_role('button',name='向前移動：工作區第 3 頁').click();page.locator('.page').nth(1).get_by_role('button',name='向前移動：工作區第 2 頁').click();page.locator('#range').fill('2');page.locator('#selectRange').click();page.locator('#rotate').click();assert page.locator('.page').nth(1).locator('.paper small').inner_text()=='90°';page.locator('#undo').click();assert page.locator('.page').nth(1).locator('.paper small').inner_text()=='0°';page.locator('#rotate').click();ok('Ordering, range selection, rotation, undo')
+    page.locator('.page').nth(2).drag_to(page.locator('.page').first,target_position={'x':8,'y':50});assert page.locator('.name').first.inner_text().startswith('<img');page.locator('#range').fill('2');page.locator('#selectRange').click();page.locator('#rotate').click();assert page.locator('.page').nth(1).locator('.paper small').inner_text()=='90°';page.locator('#undo').click();assert page.locator('.page').nth(1).locator('.paper small').inner_text()=='0°';page.locator('#rotate').click();ok('Ordering, range selection, rotation, undo')
     # Use original rotation in the third page. Select page 3 and remove/undo to verify UI.
     page.locator('#range').fill('3');page.locator('#selectRange').click();page.locator('#remove').click();assert page.locator('.page').count()==2;page.locator('#undo').click();assert page.locator('.page').count()==3;ok('Delete and undo')
     page.locator('#filename').fill('CON.pdf')
@@ -70,6 +104,18 @@ try:
         page.locator('#files').set_input_files({'name':'locked.pdf','mimeType':'application/pdf','buffer':locked});expect(page.locator('#status')).to_contain_text('未加入',timeout=15000);assert page.locator('.page').count()==3;ok('Encrypted PDF rejected')
     assert page.evaluate('''async()=>({local:localStorage.length,session:sessionStorage.length,db:(await indexedDB.databases()).length,cache:(await caches.keys()).length,sw:(await navigator.serviceWorker.getRegistrations()).length})''')=={'local':0,'session':0,'db':0,'cache':0,'sw':0};ok('No application storage, cache, or service-worker registrations')
     page.once('dialog',lambda dialog:dialog.accept());page.locator('#reset').click();expect(page.locator('#status')).to_contain_text('處理引擎就緒',timeout=15000);assert page.locator('.page').count()==0;ok('Reset terminates worker and clears workspace')
+    if not a.fixture:
+        bulk=pdf([(210+i,310,0) for i in range(55)])
+        page.locator('#files').set_input_files({'name':'bulk.pdf','mimeType':'application/pdf','buffer':bulk});expect(page.locator('#count')).to_contain_text('55 頁',timeout=20000);expect(page.locator('.page')).to_have_count(10)
+        for n in [20,30,50,10]:
+            page.locator('#pageSize').select_option(str(n));expect(page.locator('.page')).to_have_count(n)
+        page.locator('.page').first.drag_to(page.locator('#dropNext'));expect(page.locator('#viewCount')).to_contain_text('11–20 / 55');assert page.locator('.page').first.locator('.paper small').inner_text()=='0°'
+        page.locator('#range').fill('11');page.locator('#selectRange').click()
+        with page.expect_download() as d:page.locator('#extract').click()
+        assert int(PdfReader(d.value.path()).pages[0].mediabox.width)==210
+        page.locator('#viewPrev').click();expect(page.locator('#viewCount')).to_contain_text('1–10 / 55');page.locator('#all').click();expect(page.locator('#count')).to_contain_text('已選 55 頁')
+        page.once('dialog',lambda dialog:dialog.accept());page.locator('#reset').click();expect(page.locator('#status')).to_contain_text('處理引擎就緒',timeout=15000);assert page.locator('.page').count()==0
+        ok('10/20/30/50 page limits, cross-group drag and actual output order, global selection')
     assert not errors,errors;assert all(x in ['/','/favicon.ico'] for x in requests),requests;ok('No additional network requests to test server during operations')
     ctx.set_offline(False)
     if missing:
