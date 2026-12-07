@@ -4,10 +4,21 @@ const root=__dirname,read=f=>fs.readFileSync(path.join(root,f),'utf8');
 const hash=s=>crypto.createHash('sha256').update(s).digest('base64');
 const hex=b=>crypto.createHash('sha256').update(b).digest('hex');
 const jsString=v=>JSON.stringify(v).replace(/</g,'\\u003c').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029');
+// PDF.js ships one self-contained ESM worker. Convert only its module wrapper
+// for the classic Blob Worker path (file: documents can have opaque origins).
+// Any unexpected module syntax fails the build; do not widen CSP or use eval.
+function classicPreviewWorker(source){
+  const tail=source.match(/\bexport\s*\{([^{}]+)\}\s*;?\s*$/);
+  if(!tail||!tail[1].includes('WorkerMessageHandler'))throw Error('Unrecognized PDF.js worker export; review pinned vendor source');
+  const body=source.slice(0,tail.index).replace(/\bimport\.meta\.url\b/g,'self.location.href');
+  const classic="'use strict';\n"+body;
+  try{new vm.Script(classic);}catch(e){throw Error('PDF.js classic worker syntax check failed: '+e.message);}
+  return classic;
+}
 function makeHtml(worker,style=read('src/style.css'),appCode=read('src/app.js'),preview=null){
   // Embed worker source as a JS string, escaped so arbitrary library text cannot close the script tag.
   if(preview){
-    if(!appCode.includes('PDF_RESCUE_PREVIEW_V31_FIX2')||!appCode.includes('queuePreviews')||!appCode.includes("document.createElement('canvas')"))throw Error('Preview UI mismatch: replace src/app.js with v3.1 preview fix 2');
+    if(!appCode.includes('PDF_RESCUE_PREVIEW_V31_FILE_FIX')||!appCode.includes('queuePreviews')||!appCode.includes("document.createElement('canvas')"))throw Error('Preview UI mismatch: replace src/app.js with v3.1 file-mode fix');
     if(!style.includes('PDF_RESCUE_PREVIEW_V31_FIX2')||!style.includes('.paper canvas'))throw Error('Preview CSS mismatch: replace src/style.css with v3.1 preview fix 2');
   }
   const prefix=preview?preview.main+'\n;\n':'';
@@ -50,7 +61,7 @@ function main(){
   const names=['getDocument','PDFWorker','AnnotationMode'];if(names.some(n=>!bindings[n]))throw Error('PDF.js export missing');
   const assets={};for(const [folder,kind,pattern] of [['cmaps','cMapUrl',/\.bcmap$/i],['standard_fonts','standardFontDataUrl',/\.(pfb|ttf|otf)$/i]]){for(const name of fs.readdirSync(path.join(root,lib,folder))){if(pattern.test(name))assets[kind+'/'+name]=fs.readFileSync(path.join(root,lib,folder,name)).toString('base64');}}
   if(Object.keys(assets).length<100)throw Error('Preview font/CMap resources missing');
-  const {html,csp}=makeHtml(worker,undefined,undefined,{main,worker:previewWorker,api:'{'+names.map(n=>n+':'+bindings[n]).join(',')+'}',assets});fs.mkdirSync(out,{recursive:true});
+  const {html,csp}=makeHtml(worker,undefined,undefined,{main,worker:classicPreviewWorker(previewWorker),api:'{'+names.map(n=>n+':'+bindings[n]).join(',')+'}',assets});fs.mkdirSync(out,{recursive:true});
   fs.writeFileSync(path.join(out,'index.html'),html);
   const notices=[];for(const [p,record] of Object.entries(lock.packages)){if(!p||record.optional&&!fs.existsSync(path.join(root,p,'package.json')))continue;const names=fs.readdirSync(path.join(root,p)).filter(n=>/^licen[cs]e|^copying|^notice/i.test(n));if(!names.length)throw Error('License notice missing: '+p);notices.push(`${p} ${record.version}\n`+names.map(n=>read(p+'/'+n)).join('\n'));}
   for(const folder of ['cmaps','standard_fonts'])for(const n of fs.readdirSync(path.join(root,lib,folder)).filter(n=>/^licen[cs]e|^copying|^notice/i.test(n)))notices.push('pdfjs-dist/'+folder+'/'+n+'\n'+read(lib+folder+'/'+n));
@@ -64,4 +75,4 @@ function main(){
   console.log('Build complete. Review dist/SHA256SUMS; browser acceptance and approval still required.');
 }
 if(require.main===module){try{main();}catch(e){fs.rmSync(path.join(root,'dist'),{recursive:true,force:true});console.error('Build stopped:',e.message);process.exitCode=1;}}
-module.exports={makeHtml};
+module.exports={makeHtml,classicPreviewWorker};
