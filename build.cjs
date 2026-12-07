@@ -11,7 +11,21 @@ function makeHtml(worker,style=read('src/style.css'),appCode=read('src/app.js'),
   if(/<\/script/i.test(app)||/<\/style/i.test(style))throw Error('Unsafe closing tag in source');
   if(preview){const check=require('node:child_process').spawnSync(process.execPath,['--check','--input-type=module'],{input:app,encoding:'utf8',maxBuffer:8*1024*1024});if(check.status!==0)throw Error('Module syntax validation failed: '+check.stderr);}else new vm.Script(app);
   const csp=`default-src 'none'; script-src 'sha256-${hash(app)}'; script-src-attr 'none'; style-src 'sha256-${hash(style)}'; style-src-attr 'none'; connect-src 'none'; worker-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; manifest-src 'none'`;
-  const html=read('src/index.template.html').replace('__CSP__',()=>csp).replace('__STYLE__',()=>style).replace('__MODULE__',()=>preview?' type="module"':'').replace('__APP__',()=>app);
+  const template=read('src/index.template.html');
+  // Fail closed on a mixed v3.0/v3.1 upload. The old template had a plain <script>
+  // and lacked preview controls; its replacement silently ignored __MODULE__.
+  const marker='<script__MODULE__>__APP__</script>';
+  for(const token of [marker,'__CSP__','__STYLE__']){
+    if(template.split(token).length!==2)throw Error('HTML template mismatch: replace src/index.template.html with the v3.1 fix (missing or repeated '+token+')');
+  }
+  for(const id of ['pageSize','viewPrev','viewNext','viewCount','viewBack','retryPreview','crossDrop','dropPrev','dropNext']){
+    if(!template.includes('id="'+id+'"'))throw Error('HTML template missing v3.1 preview control: '+id);
+  }
+  const scriptTag=preview?'<script type="module">':'<script>';
+  const html=template.replace('__CSP__',()=>csp).replace('__STYLE__',()=>style).replace(marker,()=>scriptTag+app+'</script>');
+  // Verify the exact emitted script type and content, not only JS syntax.
+  const scripts=[...html.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/gi)];
+  if(scripts.length!==1||scripts[0][1]!== (preview?' type="module"':'')||scripts[0][2]!==app||!csp.includes("'sha256-"+hash(scripts[0][2])+"'"))throw Error('Generated script type/content/CSP hash mismatch');
   return {html,csp};
 }
 function main(){
