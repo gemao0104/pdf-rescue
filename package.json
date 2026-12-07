@@ -1,0 +1,17 @@
+{
+  "name": "pdf-rescue-secure",
+  "version": "3.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node build.cjs",
+    "test": "node --test tests/unit.test.cjs tests/engine.test.cjs",
+    "test:unit": "node --test tests/unit.test.cjs",
+    "release": "node release.cjs"
+  },
+  "dependencies": {
+    "pdf-lib": "1.17.1"
+  }
+}
