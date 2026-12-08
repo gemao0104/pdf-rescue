@@ -2,7 +2,7 @@
 import argparse, contextlib, hashlib, http.server, io, json, os, pathlib, subprocess, tempfile, threading, zipfile
 from playwright.sync_api import sync_playwright, expect
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import NameObject, DictionaryObject, DecodedStreamObject
+from pypdf.generic import NameObject, DictionaryObject, DecodedStreamObject, ArrayObject, NumberObject, TextStringObject
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(); p.add_argument('--fixture',action='store_true'); p.add_argument('--screenshot'); a=p.parse_args()
 def pdf(sizes, encrypted=False):
@@ -105,6 +105,26 @@ try:
     assert page.evaluate('''async()=>({local:localStorage.length,session:sessionStorage.length,db:(await indexedDB.databases()).length,cache:(await caches.keys()).length,sw:(await navigator.serviceWorker.getRegistrations()).length})''')=={'local':0,'session':0,'db':0,'cache':0,'sw':0};ok('No application storage, cache, or service-worker registrations')
     page.once('dialog',lambda dialog:dialog.accept());page.locator('#reset').click();expect(page.locator('#status')).to_contain_text('處理引擎就緒',timeout=15000);assert page.locator('.page').count()==0;ok('Reset terminates worker and clears workspace')
     if not a.fixture:
+        # Real annotation compatibility and independent output inspection.
+        writer=PdfWriter()
+        for src_page in PdfReader(io.BytesIO(first)).pages:writer.add_page(src_page)
+        target=writer.pages[0];N=NameObject
+        def annotation(sub,extra):
+            d=DictionaryObject({N('/Type'):N('/Annot'),N('/Subtype'):N(sub),N('/Rect'):ArrayObject([NumberObject(v) for v in (10,10,90,30)]),**extra})
+            return writer._add_object(d)
+        target[N('/Annots')]=ArrayObject([annotation('/Link',{N('/A'):DictionaryObject({N('/S'):N('/URI'),N('/URI'):TextStringObject('https://example.invalid/test')})}),annotation('/Text',{N('/Contents'):TextStringObject('TEST NOTE')})])
+        buf=io.BytesIO();writer.write(buf)
+        page.locator('#files').set_input_files({'name':'annotations.pdf','mimeType':'application/pdf','buffer':buf.getvalue()})
+        expect(page.locator('#count')).to_contain_text('2 頁',timeout=20000)
+        expect(page.locator('#status')).to_contain_text('相容性提醒')
+        expect(page.locator('canvas[data-rendered="true"]')).to_have_count(2,timeout=90000)
+        page.locator('#range').fill('1');page.locator('#selectRange').click()
+        with page.expect_download() as d:page.locator('#extract').click()
+        extracted=PdfReader(d.value.path());assert len(extracted.pages)==1
+        anns=[x.get_object() for x in extracted.pages[0]['/Annots']]
+        assert len(anns)==2 and '/A' not in anns[0] and '/Dest' not in anns[0] and anns[1]['/Contents']=='TEST NOTE'
+        page.once('dialog',lambda dialog:dialog.accept());page.locator('#reset').click();expect(page.locator('#status')).to_contain_text('處理引擎就緒',timeout=15000);assert page.locator('.page').count()==0
+        ok('Real ordinary annotated PDF import, render, export and inactive links verified independently')
         bulk=pdf([(210+i,310,0) for i in range(55)])
         page.locator('#files').set_input_files({'name':'bulk.pdf','mimeType':'application/pdf','buffer':bulk});expect(page.locator('#count')).to_contain_text('55 頁',timeout=20000);expect(page.locator('.page')).to_have_count(10)
         for n in [20,30,50,10]:
@@ -149,6 +169,13 @@ try:
             with lp.expect_download() as d: lp.locator('#merge').click()
             result=PdfReader(d.value.path())
             assert len(result.pages)==3 and result.pages[0].rotation==90
+            lp.once('dialog',lambda dialog:dialog.accept());lp.locator('#reset').click();expect(lp.locator('#status')).to_contain_text('處理引擎就緒',timeout=15000)
+            lp.locator('#files').set_input_files({'name':'local-annotations.pdf','mimeType':'application/pdf','buffer':buf.getvalue()})
+            expect(lp.locator('#status')).to_contain_text('相容性提醒',timeout=20000)
+            expect(lp.locator('canvas[data-rendered="true"]')).to_have_count(2,timeout=90000)
+            with lp.expect_download() as d:lp.locator('#merge').click()
+            local_anns=[x.get_object() for x in PdfReader(d.value.path()).pages[0]['/Annots']]
+            assert len(local_anns)==2 and '/A' not in local_anns[0] and local_anns[1]['/Contents']=='TEST NOTE'
             assert not local_errors,local_errors
             assert not external,external
             assert not any('cross-origin redirects' in x or 'PDF PREVIEW FAILURE' in x for x in local_warnings),local_warnings
