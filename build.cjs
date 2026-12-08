@@ -25,7 +25,7 @@ function makeHtml(worker,style=read('src/style.css'),appCode=read('src/app.js'),
   const app=prefix+'(()=>{\nconst WORKER_SOURCE='+jsString(worker)+';\nconst PDF_PREVIEW_API='+(preview?preview.api:'null')+';\nconst PDF_PREVIEW_WORKER='+jsString(preview?.worker||'')+';\nconst PDF_PREVIEW_ASSETS='+jsString(preview?.assets||{})+';\n'+read('src/common.js')+'\n'+appCode+'\n})();';
   if(/<\/script/i.test(app)||/<\/style/i.test(style))throw Error('Unsafe closing tag in source');
   if(preview){const check=require('node:child_process').spawnSync(process.execPath,['--check','--input-type=module'],{input:app,encoding:'utf8',maxBuffer:8*1024*1024});if(check.status!==0)throw Error('Module syntax validation failed: '+check.stderr);}else new vm.Script(app);
-  const csp=`default-src 'none'; script-src 'sha256-${hash(app)}'; script-src-attr 'none'; style-src 'sha256-${hash(style)}'; style-src-attr 'none'; connect-src 'none'; worker-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; manifest-src 'none'`;
+  const csp=`default-src 'none'; script-src 'sha256-${hash(app)}'; script-src-attr 'none'; style-src 'sha256-${hash(style)}'; style-src-attr 'none'; connect-src 'none'; worker-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; img-src data:; font-src 'none'; media-src 'none'; manifest-src 'none'`;
   const template=read('src/index.template.html');
   // Fail closed on a mixed v3.0/v3.1 upload. The old template had a plain <script>
   // and lacked preview controls; its replacement silently ignored __MODULE__.
@@ -42,6 +42,19 @@ function makeHtml(worker,style=read('src/style.css'),appCode=read('src/app.js'),
   const scripts=[...html.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/gi)];
   if(scripts.length!==1||scripts[0][1]!== (preview?' type="module"':'')||scripts[0][2]!==app||!csp.includes("'sha256-"+hash(scripts[0][2])+"'"))throw Error('Generated script type/content/CSP hash mismatch');
   return {html,csp};
+}
+function writeBrandedEntry(out,html){
+  // Keep the web entry point unchanged; the desktop-friendly file is byte-identical.
+  const entry=Buffer.from(html,'utf8');
+  fs.writeFileSync(path.join(out,'index.html'),entry);
+  fs.writeFileSync(path.join(out,'PDF 大殺器.html'),entry);
+  // The tab icon is a local embedded PNG. Also export an ICO for Windows shortcuts.
+  const iconMatch=html.match(/<link rel="icon" type="image\/png" sizes="64x64" href="data:image\/png;base64,([A-Za-z0-9+/=]+)">/);
+  if(!iconMatch)throw Error('Missing embedded PDF 大殺器 favicon: replace src/index.template.html');
+  const icon=Buffer.from(iconMatch[1],'base64');
+  if(icon.length<33||!icon.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))||icon.readUInt32BE(16)!==64||icon.readUInt32BE(20)!==64)throw Error('Invalid embedded favicon');
+  const ico=Buffer.alloc(22);ico.writeUInt16LE(1,2);ico.writeUInt16LE(1,4);ico[6]=64;ico[7]=64;ico.writeUInt16LE(1,10);ico.writeUInt16LE(32,12);ico.writeUInt32LE(icon.length,14);ico.writeUInt32LE(22,18);
+  fs.writeFileSync(path.join(out,'PDF 大殺器.ico'),Buffer.concat([ico,icon]));
 }
 function main(){
   // Fail closed: remove old build and never make a release with a stub engine.
@@ -62,7 +75,7 @@ function main(){
   const assets={};for(const [folder,kind,pattern] of [['cmaps','cMapUrl',/\.bcmap$/i],['standard_fonts','standardFontDataUrl',/\.(pfb|ttf|otf)$/i]]){for(const name of fs.readdirSync(path.join(root,lib,folder))){if(pattern.test(name))assets[kind+'/'+name]=fs.readFileSync(path.join(root,lib,folder,name)).toString('base64');}}
   if(Object.keys(assets).length<100)throw Error('Preview font/CMap resources missing');
   const {html,csp}=makeHtml(worker,undefined,undefined,{main,worker:classicPreviewWorker(previewWorker),api:'{'+names.map(n=>n+':'+bindings[n]).join(',')+'}',assets});fs.mkdirSync(out,{recursive:true});
-  fs.writeFileSync(path.join(out,'index.html'),html);
+  writeBrandedEntry(out,html);
   const notices=[];for(const [p,record] of Object.entries(lock.packages)){if(!p||record.optional&&!fs.existsSync(path.join(root,p,'package.json')))continue;const names=fs.readdirSync(path.join(root,p)).filter(n=>/^licen[cs]e|^copying|^notice/i.test(n));if(!names.length)throw Error('License notice missing: '+p);notices.push(`${p} ${record.version}\n`+names.map(n=>read(p+'/'+n)).join('\n'));}
   for(const folder of ['cmaps','standard_fonts'])for(const n of fs.readdirSync(path.join(root,lib,folder)).filter(n=>/^licen[cs]e|^copying|^notice/i.test(n)))notices.push('pdfjs-dist/'+folder+'/'+n+'\n'+read(lib+folder+'/'+n));
   fs.writeFileSync(path.join(out,'THIRD-PARTY-NOTICES.txt'),notices.join('\n\n--------------------\n\n'));
@@ -75,4 +88,4 @@ function main(){
   console.log('Build complete. Review dist/SHA256SUMS; browser acceptance and approval still required.');
 }
 if(require.main===module){try{main();}catch(e){fs.rmSync(path.join(root,'dist'),{recursive:true,force:true});console.error('Build stopped:',e.message);process.exitCode=1;}}
-module.exports={makeHtml,classicPreviewWorker};
+module.exports={makeHtml,classicPreviewWorker,writeBrandedEntry};
