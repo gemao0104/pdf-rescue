@@ -37,6 +37,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=server.serve_forever,daemon=True).start();url=f'http://127.0.0.1:{server.server_port}'
 checks=[]
 def ok(name): checks.append(name);print('PASS:',name,flush=True)
+def check_favicon(page):
+    icon=page.locator('link[rel="icon"]')
+    expect(icon).to_have_count(1)
+    assert icon.get_attribute('href').startswith('data:image/png;base64,')
+    size=icon.evaluate("""async link=>{const img=new Image();img.src=link.href;await img.decode();return [img.naturalWidth,img.naturalHeight]}""")
+    assert size==[64,64],size
 try:
   with sync_playwright() as pw:
     exe=os.getenv('CHROMIUM_PATH') or ('/usr/bin/chromium' if pathlib.Path('/usr/bin/chromium').exists() else None)
@@ -70,16 +76,21 @@ try:
         print('STARTUP DIAGNOSTIC: page errors:',repr(errors)[:4000],flush=True)
         raise
     ok('Worker startup and UI initialization')
+    check_favicon(page);ok('Embedded PNG favicon decodes under production CSP')
     # Verify CSP controls while networking is enabled. No request to these paths should reach server.
     result=page.evaluate('''async () => {const blocked=[];const violations=[];document.addEventListener('securitypolicyviolation',e=>violations.push(e.effectiveDirective));for(const u of ['/forbidden-fetch','https://example.invalid/forbidden-fetch']){try{await fetch(u);blocked.push(false);}catch{blocked.push(true);}}window.cspProbe=0;const s=document.createElement('script');s.textContent='window.cspProbe=1';document.body.append(s);s.remove();const wURL=URL.createObjectURL(new Blob([`let observed=false;self.addEventListener('securitypolicyviolation',e=>{if(e.effectiveDirective==='connect-src')observed=true});fetch(${JSON.stringify(location.origin+'/worker-forbidden')}).catch(()=>{}).finally(()=>setTimeout(()=>postMessage(observed),200))`],{type:'text/javascript'}));const worker=new Worker(wURL);const wb=await new Promise((r,j)=>{worker.onmessage=e=>r(e.data);worker.onerror=j;});worker.terminate();URL.revokeObjectURL(wURL);await new Promise(r=>setTimeout(r,150));return {blocked,inline:window.cspProbe===0,worker:wb,csp:violations.includes('connect-src')&&violations.includes('script-src-elem')};}''')
     assert result=={'blocked':[True,True],'inline':True,'worker':True,'csp':True},result;assert not any('forbidden' in x for x in requests),requests;ok('CSP blocks same-origin and cross-origin fetch, injected script and blob-worker fetch')
+    image_probe=page.evaluate("""async()=>{const denied=[];const seen=[];const listener=e=>{if(e.effectiveDirective==='img-src')seen.push(e.blockedURI)};document.addEventListener('securitypolicyviolation',listener);try{for(const u of [location.origin+'/forbidden-image','https://example.invalid/forbidden-image']){const image=new Image();image.src=u;try{await image.decode();denied.push(false)}catch{denied.push(true)}}await new Promise(r=>setTimeout(r,150));return {denied,seen}}finally{document.removeEventListener('securitypolicyviolation',listener)}}""")
+    assert image_probe['denied']==[True,True] and len(image_probe['seen'])>=2,image_probe
+    assert not any('forbidden-image' in x for x in requests),requests
+    ok('CSP still blocks same-origin and cross-origin network images')
     ctx.set_offline(True)
     page.locator('#files').set_input_files([{'name':'測試A.pdf','mimeType':'application/pdf','buffer':first},{'name':'<img onerror=alert(1)>.pdf','mimeType':'application/pdf','buffer':second}]);expect(page.locator('.page')).to_have_count(3,timeout=15000);assert page.locator('.name').last.inner_text()=='<img onerror=alert(1)>.pdf';assert page.locator('.page img').count()==0;ok('Offline import flow and filename rendered as text')
     if not a.fixture:
-        expect(page.locator('canvas[data-rendered="true"]')).to_have_count(3,timeout=90000)
+        expect(page.locator('.page canvas[data-rendered="true"]')).to_have_count(3,timeout=90000)
         assert page.locator('.page canvas').first.evaluate("c=>{const d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;return Array.from(d).some((x,i)=>i%4!==3&&x<180)}")
-        page.locator('.paper').first.dblclick();expect(page.locator('.page')).to_have_count(1);expect(page.locator('canvas[data-rendered="true"]')).to_have_count(1,timeout=30000);assert page.locator('canvas').evaluate('c=>Math.max(c.width,c.height)')>280
-        page.locator('.paper').first.dblclick();expect(page.locator('.page')).to_have_count(3);expect(page.locator('canvas[data-rendered="true"]')).to_have_count(3,timeout=90000)
+        page.locator('.paper').first.dblclick();expect(page.locator('.page')).to_have_count(1);expect(page.locator('.page canvas[data-rendered="true"]')).to_have_count(1,timeout=30000);assert page.locator('.page canvas[data-rendered="true"]').evaluate('c=>Math.max(c.width,c.height)')>280
+        page.locator('.paper').first.dblclick();expect(page.locator('.page')).to_have_count(3);expect(page.locator('.page canvas[data-rendered="true"]')).to_have_count(3,timeout=90000)
         ok('Real offline PDF thumbnails and double-click high-resolution preview')
     if a.screenshot: page.screenshot(path=a.screenshot,full_page=True)
     page.locator('.page').nth(2).drag_to(page.locator('.page').first,target_position={'x':8,'y':50});assert page.locator('.name').first.inner_text().startswith('<img');page.locator('#range').fill('2');page.locator('#selectRange').click();page.locator('#rotate').click();assert page.locator('.page').nth(1).locator('.paper small').inner_text()=='90°';page.locator('#undo').click();assert page.locator('.page').nth(1).locator('.paper small').inner_text()=='0°';page.locator('#rotate').click();ok('Ordering, range selection, rotation, undo')
@@ -91,6 +102,10 @@ try:
     if not a.fixture:
         rd=PdfReader(io.BytesIO(merged));assert [(int(x.mediabox.width),int(x.mediabox.height),x.rotation) for x in rd.pages]==[(230,330,0),(210,310,90),(220,320,90)];assert [x.extract_text().strip() for x in rd.pages]==['TEST PAGE 230','TEST PAGE 210','TEST PAGE 220']
     ok('Offline merge download'+(' (fixture only)' if a.fixture else ' and independent PDF verification'))
+    expect(page.locator('#outputMeme')).to_be_visible()
+    expect(page.locator('#outputMemeTitle')).to_have_text('這不是來了嗎')
+    page.locator('#outputMemeClose').click();expect(page.locator('#outputMeme')).to_be_hidden()
+    ok('Successful output meme and manual dismissal')
     page.locator('#range').fill('2-3');page.locator('#selectRange').click()
     with page.expect_download() as d: page.locator('#extract').click()
     if not a.fixture: assert len(PdfReader(d.value.path()).pages)==2
@@ -117,7 +132,7 @@ try:
         page.locator('#files').set_input_files({'name':'annotations.pdf','mimeType':'application/pdf','buffer':buf.getvalue()})
         expect(page.locator('#count')).to_contain_text('2 頁',timeout=20000)
         expect(page.locator('#status')).to_contain_text('相容性提醒')
-        expect(page.locator('canvas[data-rendered="true"]')).to_have_count(2,timeout=90000)
+        expect(page.locator('.page canvas[data-rendered="true"]')).to_have_count(2,timeout=90000)
         page.locator('#range').fill('1');page.locator('#selectRange').click()
         with page.expect_download() as d:page.locator('#extract').click()
         extracted=PdfReader(d.value.path());assert len(extracted.pages)==1
@@ -153,16 +168,17 @@ try:
             lp.goto((ROOT/'dist/index.html').resolve().as_uri())
             assert lp.url.startswith('file:'),lp.url
             expect(lp.locator('#status')).to_contain_text('處理引擎就緒。',timeout=15000)
+            check_favicon(lp);ok('Embedded PNG favicon decodes in offline file:// mode')
             lp.locator('#files').set_input_files([{'name':'local-a.pdf','mimeType':'application/pdf','buffer':first},{'name':'local-b.pdf','mimeType':'application/pdf','buffer':second}])
             expect(lp.locator('.page')).to_have_count(3,timeout=15000)
-            expect(lp.locator('canvas[data-rendered="true"]')).to_have_count(3,timeout=90000)
+            expect(lp.locator('.page canvas[data-rendered="true"]')).to_have_count(3,timeout=90000)
             assert lp.locator('.page canvas').first.evaluate("c=>{const d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;return Array.from(d).some((x,i)=>i%4!==3&&x<180)}")
             lp.locator('.paper').first.dblclick()
             expect(lp.locator('.page')).to_have_count(1)
-            expect(lp.locator('canvas[data-rendered="true"]')).to_have_count(1,timeout=30000)
-            assert lp.locator('canvas').evaluate('c=>Math.max(c.width,c.height)')>280
+            expect(lp.locator('.page canvas[data-rendered="true"]')).to_have_count(1,timeout=30000)
+            assert lp.locator('.page canvas[data-rendered="true"]').evaluate('c=>Math.max(c.width,c.height)')>280
             lp.locator('.paper').first.dblclick()
-            expect(lp.locator('canvas[data-rendered="true"]')).to_have_count(3,timeout=90000)
+            expect(lp.locator('.page canvas[data-rendered="true"]')).to_have_count(3,timeout=90000)
             lp.locator('.page').first.get_by_role('button',name='旋轉 90 度：工作區第 1 頁').click()
             expect(lp.locator('.page').first.locator('canvas[data-rendered="true"]')).to_have_count(1,timeout=30000)
             assert lp.locator('.page').first.locator('canvas').evaluate('c=>c.width>c.height')
@@ -172,7 +188,7 @@ try:
             lp.once('dialog',lambda dialog:dialog.accept());lp.locator('#reset').click();expect(lp.locator('#status')).to_contain_text('處理引擎就緒',timeout=15000)
             lp.locator('#files').set_input_files({'name':'local-annotations.pdf','mimeType':'application/pdf','buffer':buf.getvalue()})
             expect(lp.locator('#status')).to_contain_text('相容性提醒',timeout=20000)
-            expect(lp.locator('canvas[data-rendered="true"]')).to_have_count(2,timeout=90000)
+            expect(lp.locator('.page canvas[data-rendered="true"]')).to_have_count(2,timeout=90000)
             with lp.expect_download() as d:lp.locator('#merge').click()
             local_anns=[x.get_object() for x in PdfReader(d.value.path()).pages[0]['/Annots']]
             assert len(local_anns)==2 and '/A' not in local_anns[0] and local_anns[1]['/Contents']=='TEST NOTE'
