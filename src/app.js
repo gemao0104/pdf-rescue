@@ -111,3 +111,36 @@
   window.addEventListener('pagehide',()=>stop());window.addEventListener('pageshow',e=>{if(e.persisted){stop();void start();}});
   render();void start();
 })();
+
+// NYAN SPACE THEME — independent decorative layer, no PDF data or network access.
+(()=>{
+  const scene=document.getElementById('spaceScene'),toggle=document.getElementById('spaceToggle');
+  if(!scene||!toggle||!Element.prototype.animate)return;
+  const motion=matchMedia('(prefers-reduced-motion: reduce)');
+  let enabled=!motion.matches,catTimer=0,burstTimer=0,running=false,firstFlight=true;
+  const live=new Set(),rand=(a,b)=>a+Math.random()*(b-a);
+  function remove(node){for(const animation of node.getAnimations({subtree:true}))animation.cancel();node.remove();live.delete(node);}
+  function add(template){const node=document.getElementById(template).content.firstElementChild.cloneNode(true);scene.append(node);live.add(node);return node;}
+  function finish(node,animation){animation.finished.then(()=>remove(node),()=>remove(node));}
+  function cat(){
+    if(!running)return;
+    const node=add('spaceCatTemplate'),w=node.getBoundingClientRect().width;
+    const height=Math.max(10,innerHeight-70),headerBand=scrollY<100&&(firstFlight||Math.random()<.45);
+    const y=Math.round(headerBand?rand(Math.min(55,height),Math.min(143,height)):rand(10,height));firstFlight=false;
+    const duration=Math.max(6000,Math.min(12000,(innerWidth+w)/.17));
+    const animation=node.animate([{transform:`translate3d(${-w-12}px,${y}px,0)`},{transform:`translate3d(${innerWidth+12}px,${y}px,0)`}],{duration,easing:'linear',fill:'both'});
+    finish(node,animation);catTimer=setTimeout(cat,duration+rand(3000,11000));
+  }
+  function burst(){
+    if(!running)return;
+    const node=add('spaceBurstTemplate'),x=Math.round(rand(0,Math.max(1,innerWidth-35))),y=Math.round(rand(0,Math.max(1,innerHeight-35))),scale=rand(.45,1.1);
+    const pose=s=>`translate3d(${x}px,${y}px,0) scale(${s*scale})`;
+    finish(node,node.animate([{transform:pose(.15),opacity:0},{transform:pose(.52),opacity:.95,offset:.25},{transform:pose(1.15),opacity:0}],{duration:rand(750,1450),fill:'both',easing:'ease-out'}));
+    burstTimer=setTimeout(burst,rand(650,2100));
+  }
+  function stop(){running=false;clearTimeout(catTimer);clearTimeout(burstTimer);for(const node of [...live])remove(node);}
+  function sync(){toggle.setAttribute('aria-pressed',String(enabled));toggle.textContent=enabled?'暫停星空動畫':'開啟星空動畫';if(!enabled||document.hidden){stop();return;}if(running)return;running=true;catTimer=setTimeout(cat,rand(150,850));burstTimer=setTimeout(burst,rand(100,650));}
+  toggle.addEventListener('click',()=>{enabled=!enabled;sync();});
+  motion.addEventListener('change',event=>{enabled=!event.matches;sync();});
+  document.addEventListener('visibilitychange',sync);window.addEventListener('pagehide',stop);window.addEventListener('pageshow',sync);sync();
+})();
