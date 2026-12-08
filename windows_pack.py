@@ -4,6 +4,9 @@ HTML, icon and review documents. No registry, policy or default-browser changes.
 """
 from __future__ import annotations
 import ctypes as C
+import base64
+import sys
+import locale
 import datetime as dt
 import hashlib
 import html
@@ -122,20 +125,50 @@ def build_native(work, folder):
  <description>PDF Rescue local HTML launcher</description>
  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo>
 </assembly>''',encoding='ascii')
-    # Build-only batch script in CI. Nothing of this script is shipped to the user.
-    (work/'compile.cmd').write_text(f'''@echo off
-call "{vcvars}" >nul
-if errorlevel 1 exit /b 1
-rc.exe /nologo /fo launcher.res launcher.rc
-if errorlevel 1 exit /b 1
-cl.exe /nologo /TC /std:c17 /W4 /WX /O2 /MT /utf-8 /DUNICODE /D_UNICODE /guard:cf launcher.c launcher.res /Fe:launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /CETCOMPAT shell32.lib user32.lib ole32.lib
-if errorlevel 1 exit /b 1
-''',encoding='ascii')
-    subprocess.run(['cmd.exe','/d','/c','compile.cmd'],cwd=work,check=True,timeout=180)
+    # Build-only batch script. Keep compiler and linker hardening explicit.
+    # Each stage has its own marker, exit code, and full diagnostic output.
+    steps = [
+        ('Visual Studio environment', f'call "{vcvars}"'),
+        ('Resource compiler', 'rc.exe /nologo /fo launcher.res launcher.rc'),
+        ('C compiler', 'cl.exe /nologo /c /TC /std:c17 /W4 /WX /O2 /MT /utf-8 /DUNICODE /D_UNICODE /GS /guard:cf /Folauncher.obj launcher.c'),
+        ('Linker', 'link.exe /nologo /MACHINE:X64 /SUBSYSTEM:WINDOWS /OUT:launcher.exe /MANIFEST:NO /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /CETCOMPAT /GUARD:CF launcher.obj launcher.res shell32.lib user32.lib ole32.lib'),
+    ]
+    lines = ['@echo off', 'setlocal']
+    for stage, command in steps:
+        lines += [f'echo === {stage} ===', command,
+                  'set "stage_rc=%errorlevel%"',
+                  f'echo === {stage} exit=%stage_rc% ===',
+                  'if not "%stage_rc%"=="0" exit /b %stage_rc%']
+    lines += ['exit /b 0']
+    (work/'compile.cmd').write_bytes(('\r\n'.join(lines)+'\r\n').encode('ascii'))
+    result = subprocess.run(['cmd.exe','/d','/c','compile.cmd'], cwd=work,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            timeout=180)
+    output = result.stdout.decode(locale.getpreferredencoding(False), errors='replace')
+    print(output, flush=True)
+    if result.returncode:
+        raise RuntimeError(f'Native compiler pipeline failed ({result.returncode}); see the stage and compiler diagnostics above')
+    for filename in ('launcher.res','launcher.obj','launcher.exe'):
+        if not (work/filename).is_file() or not (work/filename).stat().st_size:
+            raise RuntimeError('Missing compiler output: '+filename)
     shutil.copyfile(work/'launcher.exe',folder/EXE)
     return (work/'launcher.ico').read_bytes()
 
+def verify_pe(exe):
+    data=exe.read_bytes()
+    if len(data)<64 or data[:2]!=b'MZ': raise RuntimeError('Invalid DOS header')
+    offset=struct.unpack_from('<I',data,60)[0]
+    if offset+24+72>len(data) or data[offset:offset+4]!=b'PE\0\0': raise RuntimeError('Invalid PE header')
+    if struct.unpack_from('<H',data,offset+4)[0]!=0x8664: raise RuntimeError('Not a native x64 PE')
+    opt=offset+24
+    if struct.unpack_from('<H',data,opt)[0]!=0x20b or struct.unpack_from('<H',data,opt+68)[0]!=2:
+        raise RuntimeError('Not a PE32+ Windows GUI executable')
+    flags=struct.unpack_from('<H',data,opt+70)[0]
+    # IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA, DYNAMIC_BASE, NX_COMPAT, GUARD_CF
+    if flags & 0x4160 != 0x4160: raise RuntimeError('Missing native hardening flags')
+
 def validate_icon(exe, expected):
+    verify_pe(exe)
     from ctypes import wintypes as W
     k=C.WinDLL('kernel32',use_last_error=True); shell=C.WinDLL('shell32',use_last_error=True); user=C.WinDLL('user32',use_last_error=True)
     k.LoadLibraryExW.argtypes=[W.LPCWSTR,W.HANDLE,W.DWORD]; k.LoadLibraryExW.restype=W.HMODULE
@@ -292,4 +325,22 @@ def main():
         shutil.rmtree(RELEASE);shutil.copytree(folder,RELEASE);verify_hashes(RELEASE)
         print('PASS: Final package hashes and inventory; only now eligible for upload.',flush=True)
 
-if __name__=='__main__':main()
+def native_preflight():
+    if os.name!='nt' or not __debug__: raise RuntimeError('Native preflight requires Windows and assertions')
+    # Reuse exactly the embedded branding source used by build.cjs, not a test icon.
+    template=(ROOT/'src'/'index.template.html').read_text(encoding='utf-8')
+    match=re.search(r'<link rel="icon" type="image/png" sizes="64x64" href="data:image/png;base64,([A-Za-z0-9+/=]+)">', template)
+    if not match: raise RuntimeError('Missing embedded branded PNG in template')
+    png=base64.b64decode(match.group(1), validate=True)
+    ico=struct.pack('<HHHBBBBHHII',0,1,1,64,64,0,0,1,32,len(png),22)+png
+    with tempfile.TemporaryDirectory(prefix='pdf-native-preflight-') as td:
+        root=Path(td); work=root/'build';work.mkdir();folder=root/'output';folder.mkdir()
+        (folder/'icon.ico').write_bytes(ico)
+        expected=build_native(work,folder)
+        validate_icon(folder/EXE,expected)
+        print('PASS: Native x64 compilation, PE hardening and Windows icon extraction. Preflight only; no release artifact.',flush=True)
+
+if __name__=='__main__':
+    if sys.argv[1:]==['--native-preflight']: native_preflight()
+    elif not sys.argv[1:]: main()
+    else: raise SystemExit('Usage: windows_pack.py [--native-preflight]')
