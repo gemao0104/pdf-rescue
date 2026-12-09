@@ -110,6 +110,35 @@ def multi_ico(original):
         entries.append(struct.pack('<BBBBHHII',n,n,0,0,1,32,len(dib),offset)); blobs.append(dib); offset+=len(dib)
     return struct.pack('<HHH',0,1,len(sizes))+b''.join(entries)+b''.join(blobs)
 
+def expected_html_header(path):
+    data = path.read_bytes()
+    if not data or len(data) > 64 * 1024 * 1024:
+        raise RuntimeError('Unexpected HTML size')
+    digest = hashlib.sha256(data).digest()
+    return ('/* Generated from the tested HTML; do not edit. */\n'
+            '#define EXPECTED_HTML_SIZE %dULL\n'
+            'static const unsigned char EXPECTED_HTML_SHA256[32] = {%s};\n'
+            % (len(data), ','.join('0x%02x' % b for b in digest)))
+
+
+def verify_integrity_gate(folder):
+    # Use a separate copy, so negative tests never modify release bytes.
+    with tempfile.TemporaryDirectory(prefix='pdf-integrity-') as td:
+        p = Path(td)
+        shutil.copyfile(folder/EXE, p/EXE)
+        original = (folder/'index.html').read_bytes()
+        target = p/'index.html'
+        def check(expected):
+            result = subprocess.run([str(p/EXE), '--verify-only'], cwd=folder, timeout=15)
+            if result.returncode != expected:
+                raise RuntimeError(f'Integrity gate expected {expected}, got {result.returncode}')
+        target.write_bytes(original); check(0)
+        target.write_bytes(bytes([original[0]^1])+original[1:]); check(2)
+        target.write_bytes(original+b'\n'); check(2)
+        target.unlink(); check(2)
+        target.write_bytes(original); check(0)
+    print('PASS: Embedded HTML SHA-256 gate: original, same-size tamper, appended bytes, missing file, restored file',flush=True)
+
 def build_native(work, folder):
     vswhere=Path(os.environ['ProgramFiles(x86)'])/'Microsoft Visual Studio/Installer/vswhere.exe'
     install=subprocess.check_output([str(vswhere),'-latest','-products','*','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-property','installationPath'],text=True).strip()
@@ -117,6 +146,7 @@ def build_native(work, folder):
     vcvars=Path(install)/'VC/Auxiliary/Build/vcvars64.bat'
     if not vcvars.is_file(): raise RuntimeError('vcvars64.bat missing')
     shutil.copyfile(ROOT/'launcher.c',work/'launcher.c')
+    (work/'expected_html.h').write_text(expected_html_header(folder/'index.html'),encoding='ascii')
     (work/'launcher.ico').write_bytes(multi_ico((folder/'icon.ico').read_bytes()))
     (work/'launcher.rc').write_text('101 ICON "launcher.ico"\n1 24 "launcher.manifest"\n',encoding='ascii')
     (work/'launcher.manifest').write_text('''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -131,7 +161,7 @@ def build_native(work, folder):
         ('Visual Studio environment', f'call "{vcvars}"'),
         ('Resource compiler', 'rc.exe /nologo /fo launcher.res launcher.rc'),
         ('C compiler', 'cl.exe /nologo /c /TC /std:c17 /W4 /WX /O2 /MT /utf-8 /DUNICODE /D_UNICODE /GS /guard:cf /Folauncher.obj launcher.c'),
-        ('Linker', 'link.exe /nologo /MACHINE:X64 /SUBSYSTEM:WINDOWS /OUT:launcher.exe /MANIFEST:NO /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /CETCOMPAT /GUARD:CF launcher.obj launcher.res shell32.lib user32.lib ole32.lib'),
+        ('Linker', 'link.exe /nologo /MACHINE:X64 /SUBSYSTEM:WINDOWS /OUT:launcher.exe /MANIFEST:NO /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /CETCOMPAT /GUARD:CF launcher.obj launcher.res shell32.lib user32.lib ole32.lib bcrypt.lib'),
     ]
     lines = ['@echo off', 'setlocal']
     for stage, command in steps:
@@ -344,6 +374,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='pdf-launcher-') as td:
         root=Path(td);work=root/'build';work.mkdir();folder=root/'tested-package';shutil.copytree(RELEASE,folder)
         expected=build_native(work,folder);validate_icon(folder/EXE,expected);print('PASS: Native x64 executable and all four embedded icon resources extracted by Windows Shell',flush=True)
+        verify_integrity_gate(folder)
         moved,evidence=verify_native_launch(folder,work);print('PASS: Actual moved-folder launcher, unrelated working directory: '+evidence,flush=True)
         verify_windows_pdf(moved);print('PASS: Real Windows offline file:// PDF import, thumbnail, zoom, rotation, export and success meme',flush=True)
         # Ensure Linux-tested HTML and documents were not replaced during Windows build.
@@ -351,8 +382,9 @@ def main():
             if sha(folder/n)!=digest or sha(moved/n)!=digest: raise RuntimeError('Artifact modified during Windows testing: '+n)
         assert sha(folder/EXE)==sha(moved/EXE)
         report=folder/'TEST-RESULTS.txt'
-        report.write_text(report.read_text(encoding='utf-8')+'\n\nWindows package gate passed: '+dt.datetime.now(dt.timezone.utc).isoformat()+'\nPASS: Native x64 launcher and embedded 16/32/48/64 icons; Windows Shell extraction.\nPASS: Native launch after relocation, from unrelated working directory: '+evidence+'.\nPASS: Actual Windows offline Chromium file-mode PDF preview, rotation, export and meme.\nThis is not a security certification or an Authenticode signature.\n',encoding='utf-8')
-        (folder/'Windows-啟動說明.txt').write_text('請完整解壓縮後，雙擊 PDF大殺器.exe。\n它是原生 Windows x64 啟動程式，使用自身資料夾的 index.html，並交由 Windows 預設瀏覽器開啟。\n彩虹貓圖示已內嵌在 EXE；不需要另外建立捷徑。\n請保留 index.html 與 EXE 在同一資料夾。可直接開啟 index.html 作為備用。\nEXE 未經 Authenticode 簽章。如機關或 Windows 安全政策禁止執行，請勿解除限制，應由資訊人員審核。\n原有資安審查與核准仍必要。\n',encoding='utf-8-sig')
+        report.write_text(report.read_text(encoding='utf-8')+'\n\nWindows package gate passed: '+dt.datetime.now(dt.timezone.utc).isoformat()+'\nPASS: Native x64 launcher and embedded 16/32/48/64 icons; Windows Shell extraction.\nPASS: Native launch after relocation, from unrelated working directory: '+evidence+'.\nPASS: Actual Windows offline Chromium file-mode PDF preview, rotation, export and meme.\nPASS: Embedded HTML SHA-256 integrity gate rejected same-size changes, appended data and missing HTML.\nThis is not a security certification or an Authenticode signature.\n',encoding='utf-8')
+        (folder/'Windows-啟動說明.txt').write_text('請完整解壓縮後，雙擊 PDF大殺器.exe。\n它是原生 Windows x64 啟動程式，使用自身資料夾的 index.html，並交由 Windows 預設瀏覽器開啟。\n彩虹貓圖示已內嵌在 EXE；不需要另外建立捷徑。\n請保留 index.html 與 EXE 在同一資料夾。EXE 會驗證建置時內嵌的 HTML SHA-256；直接開啟 index.html 不會經過此驗證。\nEXE 未經 Authenticode 簽章。如機關或 Windows 安全政策禁止執行，請勿解除限制，應由資訊人員審核。\n原有資安審查與核准仍必要。\n',encoding='utf-8-sig')
+        (folder/'SIGNATURE-STATUS.json').write_text(json.dumps({'authenticode':'unsigned','html_sha256':sha(folder/'index.html'),'launcher_sha256':sha(folder/EXE)},indent=2)+'\n',encoding='utf-8')
         write_hashes(folder);verify_hashes(folder)
         shutil.rmtree(RELEASE);shutil.copytree(folder,RELEASE);verify_hashes(RELEASE)
         print('PASS: Final package hashes and inventory; only now eligible for upload.',flush=True)
@@ -368,8 +400,10 @@ def native_preflight():
     with tempfile.TemporaryDirectory(prefix='pdf-native-preflight-') as td:
         root=Path(td); work=root/'build';work.mkdir();folder=root/'output';folder.mkdir()
         (folder/'icon.ico').write_bytes(ico)
+        (folder/'index.html').write_bytes(b'<!doctype html><title>Integrity preflight</title>')
         expected=build_native(work,folder)
         validate_icon(folder/EXE,expected)
+        verify_integrity_gate(folder)
         print('PASS: Native x64 compilation, PE hardening and Windows icon extraction. Preflight only; no release artifact.',flush=True)
 
 if __name__=='__main__':
