@@ -5,6 +5,18 @@
  if(!step){
    if(!msg.includes('處理引擎就緒'))return step+10;
    if(location.origin!=='https://toolman.invalid'||document.querySelectorAll('#spaceCatTemplate').length!==1)return -1;
+   // A data URL stays local. Only an enforced connect-src violation counts.
+   if(!window.tmCsp){
+     window.tmCsp='waiting';
+     document.addEventListener('securitypolicyviolation',e=>{
+       if(e.effectiveDirective==='connect-src' && e.disposition==='enforce' &&
+           e.blockedURI.startsWith('data'))window.tmCsp='denied';
+     });
+     fetch('data:text/plain,toolman-local-probe').then(()=>{window.tmCsp='allowed';},()=>{});
+     return 10;
+   }
+   if(window.tmCsp==='allowed')return -1;
+   if(window.tmCsp!=='denied')return 10;
    const dt=new DataTransfer();
    const bytes=Uint8Array.from(atob('TEST_PDF'),c=>c.charCodeAt(0));
    dt.items.add(new File([bytes],'測試文件.pdf',{type:'application/pdf'}));

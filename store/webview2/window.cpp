@@ -295,9 +295,32 @@ extern "C" int run_view(HINSTANCE inst,HANDLE file,BOOL test){
     while(GetMessageW(&m,nullptr,0,0)>0){TranslateMessage(&m);DispatchMessageW(&m);}
     if(waitSave){pending->put_Cancel(TRUE);waitSave->Complete();}
     waitSave.Reset();pending.Reset();operation.Reset();
+    // Each launch owns one fresh GUID folder. Never sweep other instances.
+    UINT32 pid=0;
+    HANDLE browser=nullptr;
+    if(web && SUCCEEDED(web->get_BrowserProcessId(&pid)) && pid)
+        browser=OpenProcess(SYNCHRONIZE,FALSE,pid);
     if(controller)controller->Close();
     web.Reset();controller.Reset();env.Reset();
-    std::error_code err;
-    for(int i=0;i<15;i++){fs::remove_all(profile,err);if(!err)break;Sleep(100);}
+    bool stopped=false;
+    if(browser){
+        stopped=WaitForSingleObject(browser,8000)==WAIT_OBJECT_0;
+        CloseHandle(browser);
+    }else if(!pid)stopped=true;
+    bool removed=false;
+    if(stopped){
+        for(int i=0;i<25;i++){
+            std::error_code err;
+            fs::remove_all(profile,err);
+            if(!err && !fs::exists(profile,err) && !err){removed=true;break;}
+            Sleep(100);
+        }
+    }
+    if(removed)trace("Session profile removed");
+    else{
+        trace("Session profile cleanup not confirmed");
+        if(!smoke)MessageBoxW(nullptr,L"無法確認本次 WebView2 暫存資料已清除。請先停止處理敏感資料，再聯絡資訊人員。",Title,MB_OK|MB_ICONWARNING);
+        if(!exitCode)exitCode=5;
+    }
     return exitCode;
 }

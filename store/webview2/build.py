@@ -74,6 +74,33 @@ def check_map(target):
                 assert hashlib.sha256(data[i*65536:i*65536+65536]).digest()==base64.b64decode(b.get('Hash'))
         assert names==set(z.namelist())-{'AppxBlockMap.xml','[Content_Types].xml'}
 
+def compare_archives(m,u):
+    expected={native.EXE,'index.html','THIRD-PARTY-NOTICES.txt','SBOM.json'}
+    assert len(u.namelist())==4 and set(u.namelist())==expected and u.testzip() is None
+    for name in expected:
+        assert m.read(name)==u.read(name),name
+    print('PASS all four shared files match the MSIX')
+
+def verify_release(target,version):
+    import re
+    with zipfile.ZipFile(target) as m:
+        h=m.read('index.html')
+        assert hashlib.sha256(h).digest() in m.read(native.EXE)
+        assert json.loads(m.read('SBOM.json'))['store']['version']==version
+        html=h.decode('utf8')
+        policy,=re.findall(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">',html)
+        directives=[part.strip() for part in policy.split(';') if part.strip()]
+        assert len(directives)==len(set(x.split()[0] for x in directives))
+        rules={k:val for k,val in (part.split(' ',1) for part in directives)}
+        for key in ('default-src','connect-src','base-uri','frame-src','object-src','form-action','script-src-attr','style-src-attr'):
+            assert rules[key]=="'none'",key
+        assert rules['worker-src']=='blob:' and rules['img-src']=='data:'
+        for tag in ['script','style']:
+            body,=re.findall('<'+tag+'[^>]*>(.*?)</'+tag+'>',html,re.S)
+            digest=base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()
+            assert rules[tag+'-src']=="'sha256-"+digest+"'"
+    print('PASS runtime HTML digest, SBOM and CSP checks')
+
 def main(dist,out,version):
     if os.name!='nt' or not __debug__:raise RuntimeError('Windows x64 with assertions required')
     cfg=pkg.load_identity()
@@ -97,7 +124,11 @@ def main(dist,out,version):
         finally:
             log=work/'probe.log'
             if log.exists():print(log.read_text(encoding='ascii'),flush=True)
+        probe_log=log.read_text(encoding='ascii')
+        if 'Session profile removed' not in probe_log or probe_log.count('Save completed')!=2:
+            raise RuntimeError('Missing cleanup or completion evidence')
         check_output(work)
+        print('PASS WebView2 connect-src data URL block and session profile removal')
         assert tested==native.sha(stage/'index.html')
         (stage/'AppxManifest.xml').write_bytes(xml)
         (stage/'Assets').mkdir()
@@ -106,12 +137,15 @@ def main(dist,out,version):
         target=root/'PDF-Toolman-WebView2-preview-x64.msix'
         subprocess.run([str(pkg.find_makeappx()),'pack','/d',str(stage),'/p',str(target),'/o'],check=True)
         pkg.verify_package_contents(target,stage);check_map(target)
+        verify_release(target,version)
         out.mkdir(exist_ok=False)
         shutil.copyfile(target,out/target.name)
         (out/'SHA256SUMS.txt').write_text(native.sha(target)+'  '+target.name+'\n',encoding='ascii')
         (out/'PREVIEW.txt').write_text('Unsigned x64 WebView2 preview. Not installed, WACK-tested or submitted. No sensitive documents.\n',encoding='ascii')
         with zipfile.ZipFile(out/'PDF-Toolman-WebView2-unpacked-test.zip','w',zipfile.ZIP_DEFLATED) as z:
             for n in [native.EXE,'index.html','THIRD-PARTY-NOTICES.txt','SBOM.json']:z.write(stage/n,n)
+        with zipfile.ZipFile(target) as m, zipfile.ZipFile(out/'PDF-Toolman-WebView2-unpacked-test.zip') as u:
+            compare_archives(m,u)
         with (out/'SHA256SUMS.txt').open('a',encoding='ascii') as f:
             for p in out.glob('*.zip'):f.write(native.sha(p)+'  '+p.name+'\n')
 if __name__=='__main__':

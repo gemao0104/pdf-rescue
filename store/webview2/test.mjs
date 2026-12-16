@@ -30,3 +30,24 @@ for(const state of ['ok','cancel','error']){
  if(state==='error')await assert.rejects(promise);else assert.equal(await promise,state==='ok');
 }
 console.log('PASS save state, cancel, error and unrelated event');
+
+// Exercise public input constraints with synthetic data only.
+async function reject(op,args,pattern){
+ await self.onmessage({data:{op,req:++req,...args}});
+ assert.equal(result.req,req);
+ assert.equal(result.ok,false);
+ assert.match(result.error,pattern);
+}
+await reject('add',{id:2,bytes:new Uint8Array(10)},/格式/);
+await reject('add',{id:1,bytes},/識別碼/);
+await reject('build',{items:[]},/沒有可輸出/);
+await reject('build',{items:[{doc:1,index:2,rot:0}]},/頁面資料/);
+await reject('build',{items:[{doc:1,index:0,rot:45}]},/頁面資料/);
+await reject('split',{items,chunk:0},/每份頁數/);
+await reject('split',{items,chunk:301},/每份頁數/);
+const big=await globalThis.PDFLib.PDFDocument.create();
+for(let i=0;i<301;i++)big.addPage([100,100]);
+await reject('add',{id:2,bytes:await big.save()},/頁數超限/);
+const again=await send('build',{items});
+assert.equal((await globalThis.PDFLib.PDFDocument.load(again)).getPageCount(),2);
+console.log('PASS eight invalid inputs rejected, successful export after rejection');
