@@ -1,0 +1,121 @@
+name: PDF Toolman - WebView2 Phase 2 (private preview)
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'MSIX version; final component 0'
+        default: '4.0.1.0'
+        required: true
+        type: string
+      refresh_lock:
+        description: 'Refresh outdated package-lock.json in CI; download and commit the generated lock, then disable this option'
+        default: true
+        required: true
+        type: boolean
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.13'
+      - name: Store-only assets and manifest validation
+        run: |
+          python store/test_store.py
+          python store/prepare_store.py
+      - name: Refresh dependency lock (explicit workflow option)
+        if: inputs.refresh_lock
+        run: |
+          npm install --package-lock-only --ignore-scripts --omit=optional --no-audit --no-fund
+          git diff --exit-code -- package.json
+      - name: Locked dependency installation and audit
+        run: |
+          npm ci --ignore-scripts --omit=optional --no-audit --no-fund
+          npm audit --omit=dev --omit=optional --audit-level=moderate
+      - name: Export audited lockfile for source control
+        if: inputs.refresh_lock
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: store-audited-package-lock
+          path: package-lock.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: PDF core and actual browser verification
+        run: |
+          npm test
+          node build.cjs
+          python -m pip install -r tests/requirements.txt
+          python -m playwright install --with-deps chromium
+          python tests/browser_test.py
+          python store/webview2/test.py dist/index.html
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: webview-core-internal
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+  package:
+    needs: core
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: webview-core-internal
+          path: dist
+      - name: Windows browser verification tools
+        run: |
+          python -m pip install -r tests/requirements.txt
+          python -m playwright install chromium
+      - name: Acquire signed WebView2 SDK on build runner
+        shell: pwsh
+        run: |
+          $version = '1.0.3650.58'
+          $root = Join-Path $env:RUNNER_TEMP 'wv-sdk'
+          nuget install Microsoft.Web.WebView2 -Version $version -OutputDirectory $root -Source https://api.nuget.org/v3/index.json -DirectDownload -NonInteractive -PackageSaveMode nupkg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dir = Join-Path $root "Microsoft.Web.WebView2.$version"
+          nuget verify -Signatures (Join-Path $dir "Microsoft.Web.WebView2.$version.nupkg")
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "WVSDK=$dir" >> $env:GITHUB_ENV
+      - name: Check Evergreen Runtime on disposable runner
+        shell: pwsh
+        run: |
+          $runtime = Join-Path ${env:ProgramFiles(x86)} 'Microsoft/EdgeWebView/Application/*/msedgewebview2.exe'
+          if (!(Test-Path $runtime)) {
+            $installer = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer
+            $sig = Get-AuthenticodeSignature $installer
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,') { throw 'Invalid runtime signature' }
+            $proc = Start-Process -FilePath $installer -ArgumentList '/silent','/install' -PassThru -Wait
+            if ($proc.ExitCode) { throw "Evergreen setup: $($proc.ExitCode)" }
+          }
+      - name: Compile x64, verify integrity, run WebView2 and validate MSIX
+        env:
+          STORE_VERSION: ${{ inputs.version }}
+        shell: pwsh
+        run: |
+          python store/webview2/build.py --version "$env:STORE_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: PDF-Toolman-WebView2-unsigned-preview
+          path: webview-preview/
+          if-no-files-found: error
+          retention-days: 7
