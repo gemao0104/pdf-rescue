@@ -122,6 +122,42 @@ jobs:
             $proc = Start-Process -FilePath $installer -ArgumentList '/silent','/install' -PassThru -Wait
             if ($proc.ExitCode) { throw "Evergreen setup: $($proc.ExitCode)" }
           }
+      - name: Prepare a runner-only installed probe for shell activation
+        shell: python
+        run: |
+          import os,json,re
+          from pathlib import Path
+          v=os.environ['STORE_VERSION']
+          if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+\.0',v):
+              raise ValueError('Expected four-part MSIX version ending in zero')
+          full='GEMAO.PDF_'+v+'_x64__ma6jagban61d6'
+          probe=(Path(os.environ['RUNNER_TEMP'])/'toolman-install'/'probe').resolve()
+          flag=probe/'run-once.flag'
+          if probe.exists():raise RuntimeError('Probe directory must start absent')
+          def wide(x):return 'L'+json.dumps(str(x),ensure_ascii=False)
+          code=r"""
+              // Installed test build only. The first shell launch is a normal launch.
+              if (!smoke && GetFileAttributesW(@FLAG@)!=INVALID_FILE_ATTRIBUTES) {
+                  wchar_t current[512]={};
+                  UINT32 length=static_cast<UINT32>(ARRAYSIZE(current));
+                  if (GetCurrentPackageFullName(&length,current)!=ERROR_SUCCESS ||
+                      lstrcmpW(current,@FULL@)!=0) return 61;
+                  if (!DeleteFileW(@FLAG@)) return 62;
+                  if (!SetCurrentDirectoryW(@DIR@)) return 63;
+                  if (!SetEnvironmentVariableW(L"TOOLMAN_CI_MODE",L"full") ||
+                      !SetEnvironmentVariableW(L"TOOLMAN_CI_PROBE",L"1")) return 64;
+                  smoke=true;
+                  trace("Installed package identity verified");
+              }
+          """.replace('@FLAG@',wide(flag)).replace('@FULL@',wide(full)).replace('@DIR@',wide(probe))
+          src=Path('store/webview2/window.cpp')
+          body=src.read_bytes().decode('utf-8')
+          anchor='smoke=test!=FALSE;'
+          inc='#include <windows.h>'
+          if body.count(anchor)!=1 or body.count(inc)!=1 or 'Installed package identity verified' in body:
+              raise RuntimeError('Unexpected host source. No changes applied.')
+          src.write_bytes(body.replace(inc,inc+'\n#include <appmodel.h>').replace(anchor,anchor+code).encode())
+          print('Test-only build. Expected installed package:',full)
       - name: Compile x64, verify integrity, run WebView2 and validate MSIX
         env:
           STORE_VERSION: ${{ inputs.version }}
@@ -214,18 +250,37 @@ jobs:
           Start-Sleep 3
           if (!$app.CloseMainWindow() -or !$app.WaitForExit(30000) -or $app.ExitCode -ne 0) { throw 'Normal shutdown failed' }
           "PASS Start entry, shell activation, WebView2 process and normal shutdown" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-      - name: Run the installed executable with synthetic pages
+      - name: Activate installed package through the shell with synthetic pages
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          $dir=New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\toolman-install\probe"
-          $exe=Join-Path (Get-AppxPackage -Name GEMAO.PDF).InstallLocation PDFToolman.exe
-          $env:TOOLMAN_CI_MODE='full'
-          $env:TOOLMAN_CI_PROBE='1'
-          $p=Start-Process -FilePath $exe -WorkingDirectory $dir.FullName -ArgumentList '--smoke-test' -PassThru
-          if (!$p.WaitForExit(120000)) { $p.Kill(); throw 'Installed preview timed out' }
-          Get-Content "$dir\probe.log"
-          if ($p.ExitCode -ne 0) { throw "Exit $($p.ExitCode)" }
+          $work=Join-Path $env:RUNNER_TEMP 'toolman-install'
+          $dir=New-Item -ItemType Directory -Path "$work\probe"
+          $flag=Join-Path $dir.FullName 'run-once.flag'
+          $pkg=Get-AppxPackage -Name GEMAO.PDF
+          if ($pkg.PackageFullName -ne (Get-Content "$work\target") -or $pkg.PackageFamilyName -ne $env:PFN) { throw 'Unexpected installed package' }
+          $exe=Join-Path $pkg.InstallLocation PDFToolman.exe
+          if (Get-Process PDFToolman -ErrorAction SilentlyContinue) { throw 'Unexpected process before test' }
+          $aumid="$env:PFN!PDFRescue"
+          $app=$null
+          try {
+            New-Item -ItemType File -Path $flag | Out-Null
+            Start-Process explorer.exe -ArgumentList "shell:AppsFolder\$aumid"
+            for ($i=0;$i -lt 120;$i++) {
+              Start-Sleep -Milliseconds 250
+              $app=Get-Process PDFToolman -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Select-Object -First 1
+              if ($app) { break }
+            }
+            if (!$app) { throw 'No installed process detected after shell activation' }
+            $null=$app.Handle
+            Write-Host "Tracking installed process $($app.Id)"
+            if (!$app.WaitForExit(120000)) { throw 'Installed package smoke test timed out' }
+            if ($app.ExitCode -ne 0) { throw "Installed test exit $($app.ExitCode); 61=identity 62=marker 63=directory 64=environment" }
+            if (Test-Path $flag) { throw 'Installed app did not consume the one-time test request' }
+          } finally {
+            if (Test-Path $flag) { Remove-Item -LiteralPath $flag -Force }
+            if (Test-Path "$dir\probe.log") { Get-Content "$dir\probe.log" }
+          }
       - name: Verify saved PDF, ZIP and profile cleanup
         shell: python
         run: |
@@ -235,11 +290,12 @@ jobs:
           from build import check_output
           p=Path(os.environ['RUNNER_TEMP'])/'toolman-install'/'probe'
           log=(p/'probe.log').read_text(encoding='ascii')
+          assert log.splitlines().count('Installed package identity verified')==1, 'No package identity evidence'
           assert __debug__ and 'Session profile removed' in log and log.count('Save completed')==2
           assert 'PAGE external_denied' not in log
           check_output(p)
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f:
-              print('PASS installed EXE direct smoke: two saves, PDF and ZIP contents, session cleanup.',file=f)
+              print('PASS shell-activated package with verified identity: two saves, PDF and ZIP contents, session cleanup.',file=f)
       - name: WACK diagnostic on the installed package if the kit exists
         shell: powershell
         timeout-minutes: 15
@@ -255,7 +311,7 @@ jobs:
             Write-Host '::warning::WACK unavailable. Installation checks do not certify this package.'
             exit 0
           }
-          Note 'WACK diagnostic only. Manual XML review and Windows client validation required.'
+          Note 'WACK diagnostic on instrumented CI build only. Manual XML review and Windows client validation required.'
           $full=Get-Content "$env:RUNNER_TEMP\toolman-install\target"
           $report=Join-Path $env:RUNNER_TEMP 'toolman-wack.xml'
           $reset=Start-Process $kit -ArgumentList 'reset' -Wait -PassThru
