@@ -24,7 +24,8 @@ import zlib
 
 ROOT = Path(__file__).resolve().parent
 RELEASE = ROOT / 'release'
-EXE = 'PDF大殺器.exe'
+# ASCII-only internal MSIX executable name; Store display name is independent.
+EXE = 'PDFToolman.exe'
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()

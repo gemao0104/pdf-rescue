@@ -17,6 +17,7 @@ def load_identity():
     return cfg
 
 def manifest(name,publisher,display,version):
+    if native.EXE != 'PDFToolman.exe':raise ValueError('Store executable must be PDFToolman.exe; update native_helpers.py together')
     if not re.fullmatch(r'[A-Za-z0-9.-]{3,50}',name):raise ValueError('Invalid package Identity Name')
     if not publisher.startswith('CN=') or not display.strip():raise ValueError('Provide exact Publisher and PublisherDisplayName from Partner Center')
     if not re.fullmatch(r'\d+\.\d+\.\d+\.0',version) or any(int(x)>65535 for x in version.split('.')) or int(version.split('.')[0])==0:raise ValueError('Version must be four integers, last=0 and major>0')
@@ -37,6 +38,36 @@ def find_makeappx():
     choices=sorted(root.glob('*/x64/makeappx.exe'),key=lambda p:tuple(map(int,p.parents[1].name.split('.'))),reverse=True)
     if not choices:raise RuntimeError('Windows SDK MakeAppx missing')
     return choices[0]
+def verify_package_contents(package_path, stage):
+    # All payload part names are intentionally ASCII and URI-safe. MSIX uses
+    # OPC part names; do not silently skip missing or renamed payload files.
+    expected = {}
+    for p in stage.rglob('*'):
+        if p.is_symlink():raise RuntimeError('Symlink in staging: '+str(p))
+        if p.is_file():
+            name = p.relative_to(stage).as_posix()
+            if not re.fullmatch(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*',name):
+                raise RuntimeError('Non-ASCII or unsafe MSIX payload name: '+name)
+            expected[name] = p
+    metadata = {'AppxBlockMap.xml','[Content_Types].xml'}
+    with zipfile.ZipFile(package_path) as z:
+        names=z.namelist()
+        print('MSIX archive members: '+repr(names),flush=True)
+        if len({n.casefold() for n in names})!=len(names):raise RuntimeError('Duplicate MSIX archive member')
+        if z.testzip():raise RuntimeError('Corrupt MSIX')
+        actual=set(names)
+        missing=(set(expected)|metadata)-actual
+        unexpected=actual-set(expected)-metadata
+        if missing or unexpected:
+            raise RuntimeError(f'MSIX inventory mismatch; missing={sorted(missing)!r}; unexpected={sorted(unexpected)!r}')
+        for name,p in expected.items():
+            if z.read(name)!=p.read_bytes():raise RuntimeError('Package content mismatch '+name)
+        root=E.fromstring(z.read('AppxManifest.xml'))
+        apps=root.findall(f'.//{{{F}}}Application')
+        if len(apps)!=1 or apps[0].get('Executable')!=native.EXE or native.EXE not in expected:
+            raise RuntimeError('Manifest executable does not match verified payload')
+    print('PASS: MSIX exact inventory, CRC, payload byte comparison and manifest executable',flush=True)
+
 def package(dist,out,identity,publisher,display,version):
     if os.name!='nt' or not __debug__:raise RuntimeError('Windows runner and assertions required')
     xml=manifest(identity,publisher,display,version)
@@ -58,11 +89,7 @@ def package(dist,out,identity,publisher,display,version):
         for n in ['Square44x44Logo','Square150x150Logo','Wide310x150Logo','StoreLogo']:shutil.copyfile(HERE/'assets'/f'{n}.png',assets/f'{n}.png')
         sdk=find_makeappx(); temp_package=Path(td)/'preview.msix'
         subprocess.run([str(sdk),'pack','/d',str(stage),'/p',str(temp_package),'/o'],check=True)
-        with zipfile.ZipFile(temp_package) as z:
-            if z.testzip():raise RuntimeError('Corrupt MSIX')
-            for p in stage.rglob('*'):
-                if p.is_file() and z.read(p.relative_to(stage).as_posix())!=p.read_bytes():raise RuntimeError('Package content mismatch '+str(p))
-            if 'AppxBlockMap.xml' not in z.namelist():raise RuntimeError('Missing block map')
+        verify_package_contents(temp_package,stage)
         shutil.copyfile(temp_package,target)
     (out/'SHA256SUMS.txt').write_text(hashlib.sha256(target.read_bytes()).hexdigest()+'  '+target.name+'\n',encoding='ascii')
     (out/'PREVIEW-NOT-SUBMITTED.txt').write_text('Unsigned development package. Not installed, WACK-tested, certified or submitted. Uses default browser, not WebView2. Do not deploy to sensitive systems.\n',encoding='utf-8')

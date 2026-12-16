@@ -1,4 +1,4 @@
-import unittest, xml.etree.ElementTree as E, struct, base64, re
+import unittest, xml.etree.ElementTree as E, struct, base64, re, tempfile, zipfile
 from pathlib import Path
 import package_store as p
 import native_helpers as n
@@ -19,6 +19,32 @@ class StoreTests(unittest.TestCase):
         root=E.fromstring(p.manifest(cfg['name'],cfg['publisher'],cfg['publisher_display_name'],'4.0.0.0'))
         self.assertEqual(root.find(f'{{{p.F}}}Identity').attrib,{'Name':cfg['name'],'Publisher':cfg['publisher'],'Version':'4.0.0.0','ProcessorArchitecture':'x64'})
         self.assertEqual(root.find(f'.//{{{p.F}}}PublisherDisplayName').text,'GEMAO')
+    def test_ascii_executable_and_package_inventory(self):
+        self.assertEqual(n.EXE,'PDFToolman.exe')
+        cfg=p.load_identity()
+        xml=p.manifest(cfg['name'],cfg['publisher'],cfg['publisher_display_name'],'4.0.0.0')
+        root=E.fromstring(xml)
+        self.assertEqual(root.find(f'.//{{{p.F}}}Application').get('Executable'),'PDFToolman.exe')
+        self.assertEqual(root.find(f'.//{{{p.F}}}DisplayName').text,'PDF 大殺器')
+        with tempfile.TemporaryDirectory() as td:
+            folder=Path(td); stage=folder/'stage';stage.mkdir()
+            (stage/'Assets').mkdir()
+            files={'AppxManifest.xml':xml,n.EXE:b'MZ fixture','index.html':b'<html>fixture</html>','Assets/StoreLogo.png':b'fixture'}
+            for name,data in files.items():(stage/name).write_bytes(data)
+            msix=folder/'fixture.msix'
+            def make(changes=None,remove=None,extra=None):
+                members=dict(files);members.update({'AppxBlockMap.xml':b'<BlockMap/>','[Content_Types].xml':b'<Types/>'})
+                if changes:members.update(changes)
+                if remove:members.pop(remove)
+                if extra:members.update(extra)
+                with zipfile.ZipFile(msix,'w') as z:
+                    for name,data in members.items():z.writestr(name,data)
+            make();p.verify_package_contents(msix,stage)
+            for kwargs in ({'remove':n.EXE},{'changes':{n.EXE:b'MZ altered'}},{'extra':{'unexpected.exe':b'bad'}},{'extra':{'pdftoolman.exe':b'bad'}},{'remove':'AppxBlockMap.xml'},{'remove':n.EXE,'extra':{'PDF%E5%A4%A7.exe':b'MZ fixture'}}):
+                with self.subTest(kwargs=kwargs):
+                    make(**kwargs)
+                    with self.assertRaises(RuntimeError):p.verify_package_contents(msix,stage)
+
     def test_reject_bad_identity(self):
         for args in [('bad/name','CN=A','A','4.0.0.0'),('Valid.Name','A','A','4.0.0.0'),('Valid.Name','CN=A','A','4.0.0.1'),('Valid.Name','CN=A','A','99999.0.0.0')]:
             with self.assertRaises(ValueError):p.manifest(*args)
