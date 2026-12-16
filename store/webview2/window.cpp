@@ -161,10 +161,15 @@ static HRESULT resource(ICoreWebView2*,ICoreWebView2WebResourceRequestedEventArg
     CHECK(args->get_Request(&req));
     CHECK(req->get_Uri(&uri.p));CHECK(req->get_Method(&method.p));
     auto u=uri.str();
-    if(localBlob(u)||u.rfind(L"data:",0)==0)return S_OK;
+    if(localBlob(u)){trace("PAGE blob");return S_OK;}
+    if(u.rfind(L"data:",0)==0){trace("PAGE data");return S_OK;}
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT context{};
     CHECK(args->get_ResourceContext(&context));
     bool yes=u==Home && method.str()==L"GET" && context==COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
+    if(yes)trace("PAGE document");
+    else if(u.rfind(L"https://toolman.invalid/",0)==0 || u.rfind(L"about:",0)==0)
+        trace("PAGE local_denied");
+    else trace("PAGE external_denied");
     ComPtr<IStream> stream;
     if(yes)stream.Attach(SHCreateMemStream(page.data(),static_cast<UINT>(page.size())));
     ComPtr<ICoreWebView2WebResourceResponse> response;
@@ -191,10 +196,10 @@ static HRESULT bindView(HRESULT hr,ICoreWebView2Controller* c){
         [](ICoreWebView2*,ICoreWebView2NavigationStartingEventArgs* a)->HRESULT{
             Text url;a->get_Uri(&url.p);
             if(initial&&url.str()==Home){initial=false;return S_OK;}
-            return a->put_Cancel(TRUE);
+            trace("PAGE navigation_denied");return a->put_Cancel(TRUE);
         }).Get(),&t));
     CHECK(web->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
-        [](ICoreWebView2*,ICoreWebView2NewWindowRequestedEventArgs* a){return a->put_Handled(TRUE);}).Get(),&t));
+        [](ICoreWebView2*,ICoreWebView2NewWindowRequestedEventArgs* a){trace("PAGE popup_denied");return a->put_Handled(TRUE);}).Get(),&t));
     CHECK(web->add_PermissionRequested(Callback<ICoreWebView2PermissionRequestedEventHandler>(permission).Get(),&t));
     CHECK(web->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>(
         [](ICoreWebView2*,ICoreWebView2ProcessFailedEventArgs*){return failed(E_ABORT);}).Get(),&t));

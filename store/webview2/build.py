@@ -4,6 +4,7 @@ import base64, hashlib,io,os,shutil,sys,subprocess,tempfile,zipfile,argparse,jso
 from xml.etree import ElementTree as ET
 from pypdf import PdfWriter,PdfReader
 from transform import prepare
+import network_check
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 import package_store as pkg
@@ -119,14 +120,14 @@ def main(dist,out,version):
         native.verify_windows_pdf(stage)
         print('Starting WebView2 smoke test',flush=True)
         try:
-            subprocess.run([str(stage/native.EXE),'--smoke-test'],cwd=work,check=True,timeout=115,
-                           env={**os.environ,'TOOLMAN_CI_PROBE':'1'})
+            report=network_check.run(stage/native.EXE,work)
         finally:
             log=work/'probe.log'
             if log.exists():print(log.read_text(encoding='ascii'),flush=True)
         probe_log=log.read_text(encoding='ascii')
         if 'Session profile removed' not in probe_log or probe_log.count('Save completed')!=2:
             raise RuntimeError('Missing cleanup or completion evidence')
+        network_check.review(report,probe_log)
         check_output(work)
         print('PASS WebView2 connect-src data URL block and session profile removal')
         assert tested==native.sha(stage/'index.html')
@@ -147,6 +148,10 @@ def main(dist,out,version):
         with zipfile.ZipFile(target) as m, zipfile.ZipFile(out/'PDF-Toolman-WebView2-unpacked-test.zip') as u:
             compare_archives(m,u)
         with (out/'SHA256SUMS.txt').open('a',encoding='ascii') as f:
+            report.update(version=version,exe_sha256=native.sha(stage/native.EXE),msix_sha256=native.sha(target))
+            summary=out/'NETWORK-REPORT.json'
+            summary.write_text(json.dumps(report,indent=2),encoding='utf8')
+            f.write(native.sha(summary)+'  '+summary.name+'\n')
             for p in out.glob('*.zip'):f.write(native.sha(p)+'  '+p.name+'\n')
 if __name__=='__main__':
     parser=argparse.ArgumentParser()

@@ -30,5 +30,7 @@
  if(!msg.includes('檔案已儲存')||el('split').disabled)return step+10;
  if(el('outputMemeNote').textContent!=='自己去下載找吧你')return -1;
  if(step===2){window.toolmanProbe=3;el('split').click();return step+10;}
+ if(!window.toolmanSettle)window.toolmanSettle=performance.now();
+ if(performance.now()-window.toolmanSettle<3000)return 13;
  return 1;
 })()
