@@ -54,6 +54,7 @@ static void resize(){
 }
 static void report(const wchar_t* state){
     if(operation)operation->remove_StateChanged(change);
+    trace(!wcscmp(state,L"ok")?"Save completed":(!wcscmp(state,L"cancel")?"Save cancelled":"Save failed"));
     operation.Reset();
     wstring js=L"window.dispatchEvent(new CustomEvent('toolman-save',{detail:{url:'"+active+L"',state:'"+state+L"'}}))";
     active.clear();
@@ -64,6 +65,34 @@ static bool localBlob(const wstring& u){
     auto id=u.substr(wcslen(Prefix));
     return id.size()==36 && id.find_first_not_of(L"0123456789abcdefABCDEF-")==wstring::npos;
 }
+// Only this verified local document may request sequential downloads.
+// The DownloadStarting gate still requires a local blob and per-file Save As.
+static HRESULT permission(ICoreWebView2* sender,ICoreWebView2PermissionRequestedEventArgs* args){
+    CHECK(args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY));
+    ComPtr<ICoreWebView2PermissionRequestedEventArgs3> ephemeral;
+    if(FAILED(args->QueryInterface(IID_PPV_ARGS(ephemeral.GetAddressOf())))||
+       FAILED(ephemeral->put_SavesInProfile(FALSE))){
+        trace("Permission denied: cannot enforce ephemeral scope");
+        return S_OK;
+    }
+    COREWEBVIEW2_PERMISSION_KIND kind{};
+    if(FAILED(args->get_PermissionKind(&kind))||
+       kind!=COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS)return S_OK;
+    Text source,request;
+    if(!sender||loading||operation||pending||FAILED(sender->get_Source(&source.p))||
+       FAILED(args->get_Uri(&request.p))||source.str()!=Home){
+        trace("Sequential downloads denied: source or state");
+        return S_OK;
+    }
+    const auto uri=request.str();
+    if(uri!=Home&&uri!=L"https://toolman.invalid/"&&uri!=L"https://toolman.invalid"&&!localBlob(uri)){
+        trace("Sequential downloads denied: request origin");
+        return S_OK;
+    }
+    CHECK(args->put_State(COREWEBVIEW2_PERMISSION_STATE_ALLOW));
+    trace("Sequential downloads allowed for verified local document only");
+    return S_OK;
+}
 static void saveDialog(){
     if(!pending)return;
     trace("DownloadStarting received");
@@ -72,6 +101,7 @@ static void saveDialog(){
     wstring name=fs::path(suggested.str()).filename().wstring();
     wstring ext=fs::path(name).extension().wstring();
     const bool zip=ext==L".zip";
+    trace(zip?"ZIP destination requested":(ext==L".pdf"?"PDF destination requested":"Unexpected file extension"));
     const bool valid=(zip||ext==L".pdf") && name.size()<240 && name.find_first_of(L":/\\") == wstring::npos;
     wchar_t dest[32768]={};
     bool cancel=false,ok=false;
@@ -95,7 +125,13 @@ static void saveDialog(){
     if(ok)ok=SUCCEEDED(operation->add_StateChanged(
         Callback<ICoreWebView2StateChangedEventHandler>([](ICoreWebView2DownloadOperation* op,IUnknown*)->HRESULT{
             COREWEBVIEW2_DOWNLOAD_STATE state{};
-            if(FAILED(op->get_State(&state))||state==COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED)report(L"error");
+            if(FAILED(op->get_State(&state))||state==COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED){
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON reason{};
+                if(SUCCEEDED(op->get_InterruptReason(&reason))){
+                    char line[80];sprintf_s(line,"Download interrupted: reason=%d",static_cast<int>(reason));trace(line);
+                }
+                report(L"error");
+            }
             else if(state==COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED)report(L"ok");
             return S_OK;
         }).Get(),&change));
@@ -108,9 +144,11 @@ static void saveDialog(){
 static HRESULT download(ICoreWebView2*,ICoreWebView2DownloadStartingEventArgs* args){
     ComPtr<ICoreWebView2DownloadOperation> op;
     Text uri;
+    trace("DownloadStarting event");
     args->put_Handled(TRUE);
     if(operation||FAILED(args->get_DownloadOperation(&op))||!op||
        FAILED(op->get_Uri(&uri.p))||!localBlob(uri.str())||FAILED(args->GetDeferral(&waitSave))){
+        trace("Rejected download: unexpected blob, concurrent operation or missing deferral");
         args->put_Cancel(TRUE);return S_OK;
     }
     operation=op;active=uri.str();pending=args;
@@ -157,8 +195,7 @@ static HRESULT bindView(HRESULT hr,ICoreWebView2Controller* c){
         }).Get(),&t));
     CHECK(web->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
         [](ICoreWebView2*,ICoreWebView2NewWindowRequestedEventArgs* a){return a->put_Handled(TRUE);}).Get(),&t));
-    CHECK(web->add_PermissionRequested(Callback<ICoreWebView2PermissionRequestedEventHandler>(
-        [](ICoreWebView2*,ICoreWebView2PermissionRequestedEventArgs* a){return a->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);}).Get(),&t));
+    CHECK(web->add_PermissionRequested(Callback<ICoreWebView2PermissionRequestedEventHandler>(permission).Get(),&t));
     CHECK(web->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>(
         [](ICoreWebView2*,ICoreWebView2ProcessFailedEventArgs*){return failed(E_ABORT);}).Get(),&t));
     ComPtr<ICoreWebView2_22> latest;CHECK(web.As(&latest));
