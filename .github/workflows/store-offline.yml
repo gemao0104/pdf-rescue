@@ -1,0 +1,260 @@
+name: PDF Toolman - Offline verification
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'MSIX version; final component 0'
+        default: '4.0.5.0'
+        required: true
+        type: string
+      refresh_lock:
+        description: 'Refresh outdated package-lock.json in CI; download and commit the generated lock, then disable this option'
+        default: true
+        required: true
+        type: boolean
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.13'
+      - name: Store-only assets and manifest validation
+        run: |
+          python store/test_store.py
+          python store/prepare_store.py
+      - name: Refresh dependency lock (explicit workflow option)
+        if: inputs.refresh_lock
+        run: |
+          npm install --package-lock-only --ignore-scripts --omit=optional --no-audit --no-fund
+          git diff --exit-code -- package.json
+      - name: Locked dependency installation and audit
+        run: |
+          npm ci --ignore-scripts --omit=optional --no-audit --no-fund
+          npm audit --omit=dev --omit=optional --audit-level=moderate
+      - name: Export audited lockfile for source control
+        if: inputs.refresh_lock
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: store-audited-package-lock
+          path: package-lock.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: PDF core and actual browser verification
+        run: |
+          npm test
+          node build.cjs
+          python -m pip install -r tests/requirements.txt
+          python -m playwright install --with-deps chromium
+          python tests/browser_test.py
+          python store/webview2/test.py dist/index.html
+      - name: Chromium offline in isolated Linux network namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/isolated.py" <<'PYTEST'
+          from pathlib import Path
+          import sys,io,base64,tempfile,os,hashlib,zipfile,time
+          from pypdf import PdfWriter,PdfReader
+          from playwright.sync_api import sync_playwright
+          if not __debug__:raise RuntimeError('Assertions required')
+          if sys.platform=="linux":
+              assert set(os.listdir('/sys/class/net'))=={'lo'},'Expected isolated network namespace'
+          sys.path.insert(0,'store/webview2')
+          from transform import adapt
+          html=adapt(Path(sys.argv[1]).read_bytes().decode()).encode()
+          print('HTML SHA256',hashlib.sha256(html).hexdigest())
+          w=PdfWriter()
+          for width in [216,320]:w.add_blank_page(width=width,height=420)
+          f=io.BytesIO();w.write(f)
+          probe=Path('store/webview2/probe.js').read_text(encoding='utf8').replace('TEST_PDF',base64.b64encode(f.getvalue()).decode())
+          with tempfile.TemporaryDirectory() as d,sync_playwright() as pw:
+              browser=pw.chromium.launch()
+              ctx=browser.new_context(offline=True,accept_downloads=True,service_workers='block')
+              url='https://toolman.invalid/index.html'
+              rejected=[]; downloads=[];errors=[]
+              def handle(route):
+                  if route.request.url==url and route.request.is_navigation_request():
+                      route.fulfill(status=200,body=html,content_type='text/html; charset=utf-8')
+                  else:
+                      rejected.append(route.request.url.split(':')[0]);route.abort()
+              ctx.route('**/*',handle)
+              page=ctx.new_page()
+              page.on('download',downloads.append)
+              page.on('pageerror',lambda e:errors.append(str(e)[:120]))
+              page.goto(url)
+              assert page.evaluate('navigator.onLine') is False
+              end=time.monotonic()+70
+              saved=[]
+              while time.monotonic()<end:
+                  v=page.evaluate(probe)
+                  assert v in (1,10,11,12,13),(v,errors)
+                  if v==1:break
+                  page.wait_for_timeout(250)
+                  while downloads:
+                      item=downloads.pop(0)
+                      ext=Path(item.suggested_filename).suffix
+                      assert ext==['.pdf','.zip'][len(saved)] and item.url.startswith('blob:https://toolman.invalid/')
+                      item.save_as(Path(d)/('probe'+ext));saved.append(ext)
+                      page.evaluate("url=>window.dispatchEvent(new CustomEvent('toolman-save',{detail:{url,state:'ok'}}))",item.url)
+              else:raise TimeoutError((v,page.locator('#status').inner_text(),errors,rejected))
+              assert not errors and not rejected and saved==['.pdf','.zip'],(errors,rejected,saved)
+              pdf=PdfReader(Path(d)/'probe.pdf')
+              assert [int(p.mediabox.width) for p in pdf.pages]==[216,320] and pdf.metadata.creator=='PDF Toolman 4.0'
+              with zipfile.ZipFile(Path(d)/'probe.zip') as z:
+                  assert z.testzip() is None and len(set(z.namelist()))==len(z.namelist())==2
+                  for n,width in zip(sorted(z.namelist()),[216,320]):
+                      part=PdfReader(io.BytesIO(z.read(n)))
+                      assert len(part.pages)==1 and int(part.pages[0].mediabox.width)==width
+              browser.close()
+              print('PASS offline Chromium: import, two thumbnails, merged PDF, split ZIP, simulated host acknowledgment')
+          PYTEST
+          sudo unshare --net -- bash -ec 'ip link set lo up; exec runuser -u "$1" -- env HOME="$2" PATH="$3" LD_LIBRARY_PATH="$4" "$5" "$6" dist/index.html' _ "$(id -un)" "$HOME" "$PATH" "${LD_LIBRARY_PATH:-}" "$(command -v python)" "$RUNNER_TEMP/isolated.py"
+          echo 'PASS: isolated Chromium import, thumbnails, merge and split with simulated save acknowledgment.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: webview-core-internal
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+  package:
+    needs: core
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: webview-core-internal
+          path: dist
+      - name: Windows browser verification tools
+        run: |
+          python -m pip install -r tests/requirements.txt
+          python -m playwright install chromium
+      - name: Acquire signed WebView2 SDK on build runner
+        shell: pwsh
+        run: |
+          $version = '1.0.3650.58'
+          $root = Join-Path $env:RUNNER_TEMP 'wv-sdk'
+          nuget install Microsoft.Web.WebView2 -Version $version -OutputDirectory $root -Source https://api.nuget.org/v3/index.json -DirectDownload -NonInteractive -PackageSaveMode nupkg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dir = Join-Path $root "Microsoft.Web.WebView2.$version"
+          nuget verify -Signatures (Join-Path $dir "Microsoft.Web.WebView2.$version.nupkg")
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "WVSDK=$dir" >> $env:GITHUB_ENV
+      - name: Check Evergreen Runtime on disposable runner
+        shell: pwsh
+        run: |
+          $runtime = Join-Path ${env:ProgramFiles(x86)} 'Microsoft/EdgeWebView/Application/*/msedgewebview2.exe'
+          if (!(Test-Path $runtime)) {
+            $installer = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer
+            $sig = Get-AuthenticodeSignature $installer
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,') { throw 'Invalid runtime signature' }
+            $proc = Start-Process -FilePath $installer -ArgumentList '/silent','/install' -PassThru -Wait
+            if ($proc.ExitCode) { throw "Evergreen setup: $($proc.ExitCode)" }
+          }
+      - name: Compile x64, verify integrity, run WebView2 and validate MSIX
+        env:
+          STORE_VERSION: ${{ inputs.version }}
+        shell: pwsh
+        run: |
+          python store/webview2/build.py --version "$env:STORE_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate the newly built test pair and MSIX
+        shell: python
+        run: |
+          import sys,zipfile,hashlib
+          from pathlib import Path
+          sys.path.insert(0,'store/webview2')
+          from build import compare_archives
+          out=Path('webview-preview')
+          dest=Path('offline-stage')
+          dest.mkdir()
+          with zipfile.ZipFile(next(out.glob('*.msix'))) as m, zipfile.ZipFile(next(out.glob('*unpacked-test.zip'))) as u:
+              compare_archives(m,u)
+              for name in ['PDFToolman.exe','index.html']:
+                  data=u.read(name)
+                  assert m.read(name)==data
+                  (dest/name).write_bytes(data)
+                  print(name,hashlib.sha256(data).hexdigest())
+      - name: Native WebView2 with outbound blocks on this disposable VM
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'offline-stage/PDFToolman.exe').Path
+          $paths = @($exe)
+          foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, $env:LOCALAPPDATA)) {
+            $paths += @(Get-Item "$root/Microsoft/EdgeWebView/Application/*/msedgewebview2.exe" -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          }
+          $paths = @($paths | Sort-Object -Unique)
+          if ($paths.Count -lt 2) { throw 'No installed WebView2 runtime found' }
+          function Assert-Firewall {
+            $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
+            if ($profiles.Count -lt 3 -or @($profiles | Where-Object { $_.Enabled -ne 'True' }).Count) {
+              throw 'INCONCLUSIVE: firewall profiles not active'
+            }
+          }
+          Assert-Firewall
+          $rules = @()
+          $p = $null
+          $observed = $false
+          try {
+            foreach ($path in $paths) {
+              $id = 'Toolman-' + [guid]::NewGuid().ToString()
+              New-NetFirewallRule -Name $id -DisplayName $id -Direction Outbound -Action Block -Program $path -Profile Any -Enabled True | Out-Null
+              $rules += $id
+              $r = Get-NetFirewallRule -PolicyStore ActiveStore -Name $id
+              $app = $r | Get-NetFirewallApplicationFilter
+              if ($r.Enabled -ne 'True' -or $r.Action -ne 'Block' -or $r.Direction -ne 'Outbound' -or [Environment]::ExpandEnvironmentVariables($app.Program) -ne $path) { throw 'Block rule not confirmed' }
+            }
+            $env:TOOLMAN_CI_MODE='full'
+            $env:TOOLMAN_CI_PROBE='1'
+            $p = Start-Process -FilePath $exe -WorkingDirectory (Resolve-Path offline-stage).Path -ArgumentList '--smoke-test' -PassThru
+            $limit = [datetime]::UtcNow.AddSeconds(115)
+            while (!$p.HasExited) {
+              if ([datetime]::UtcNow -gt $limit) { throw 'Native smoke timeout' }
+              $children = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe' AND ParentProcessId=$($p.Id)")
+              foreach ($child in $children) {
+                if (!$child.ExecutablePath -or $paths -notcontains $child.ExecutablePath) { throw 'Uncovered runtime path' }
+                $observed = $true
+              }
+              Start-Sleep -Milliseconds 400
+            }
+            if (!$observed -or $p.ExitCode -ne 0) { throw "Runtime observed=$observed exit=$($p.ExitCode)" }
+            Assert-Firewall
+          } finally {
+            if ($p -and !$p.HasExited) { $p.Kill($true) }
+            foreach ($id in $rules) { Remove-NetFirewallRule -Name $id -ErrorAction Continue }
+            if (Test-Path offline-stage/probe.log) { Get-Content offline-stage/probe.log }
+          }
+      - name: Independently read both native outputs
+        shell: python
+        run: |
+          import sys,os
+          from pathlib import Path
+          sys.path.insert(0,'store/webview2')
+          from build import check_output
+          folder=Path('offline-stage')
+          log=(folder/'probe.log').read_text(encoding='ascii')
+          assert __debug__ and log.count('Save completed')==2 and 'Session profile removed' in log
+          assert not any(x in log for x in ['PAGE external_denied','PAGE navigation_denied','PAGE popup_denied'])
+          check_output(folder)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f:
+              f.write('PASS: outbound rules for EXE and observed WebView2 runtime. Two saves, merged PDF, split ZIP and profile cleanup verified. No installation or WACK test.\n')
