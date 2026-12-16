@@ -7,6 +7,11 @@ on:
         default: '4.0.0.0'
         required: true
         type: string
+      refresh_lock:
+        description: 'Refresh outdated package-lock.json in CI; download and commit the generated lock, then disable this option'
+        default: true
+        required: true
+        type: boolean
 permissions:
   contents: read
 jobs:
@@ -27,10 +32,23 @@ jobs:
         run: |
           python store/test_store.py
           python store/prepare_store.py
+      - name: Refresh dependency lock (explicit workflow option)
+        if: inputs.refresh_lock
+        run: |
+          npm install --package-lock-only --ignore-scripts --omit=optional --no-audit --no-fund
+          git diff --exit-code -- package.json
       - name: Locked dependency installation and audit
         run: |
           npm ci --ignore-scripts --omit=optional --no-audit --no-fund
           npm audit --omit=dev --omit=optional --audit-level=moderate
+      - name: Export audited lockfile for source control
+        if: inputs.refresh_lock
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: store-audited-package-lock
+          path: package-lock.json
+          if-no-files-found: error
+          retention-days: 7
       - name: PDF core and actual browser verification
         run: |
           npm test
