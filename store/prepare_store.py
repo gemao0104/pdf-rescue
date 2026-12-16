@@ -2,7 +2,24 @@
 from pathlib import Path
 import base64, re, argparse
 HERE=Path(__file__).resolve().parent
-ROCKET='''<template id="spaceCatTemplate"><div class="space-flight"><div class="space-rainbow"></div><svg class="space-cat" viewBox="0 0 43 27" xmlns="http://www.w3.org/2000/svg" focusable="false"><path fill="#f4ba61" d="M1 14L12 9V19Z"/><path fill="#f1f5fa" d="M10 5H29L42 13L29 22H10Z"/><path fill="#16a89b" d="M13 5L9 1H22L29 5M13 22L9 26H22L29 22"/><path fill="#122039" d="M23 9H30V17H23Z"/><path fill="#8eddd2" d="M24 10H29V15H24Z"/></svg></div></template>'''
+def flight_template():
+    images=[]
+    for i in range(1,6):
+        data=(HERE/'assets'/'flight'/f'cat-{i}.png').read_bytes()
+        if data[:8]!=b'\x89PNG\r\n\x1a\n':raise ValueError('Invalid flight PNG')
+        w=int.from_bytes(data[16:20],'big');h=int.from_bytes(data[20:24],'big')
+        if not (0<w<=512 and 0<h<=512):raise ValueError('Invalid flight image dimensions')
+        encoded=base64.b64encode(data).decode('ascii')
+        images.append(f'<img class="space-cat" data-cat-id="{i}" width="{w}" height="{h}" src="data:image/png;base64,{encoded}" alt="" draggable="false">')
+    return '<template id="spaceCatTemplate"><div class="space-flight"><div class="space-rainbow"></div>'+''.join(images)+'</div></template>'
+
+FLIGHT_ADD="""  // Choose every supplied sprite once per shuffled cycle; avoid immediate repeats.
+  let catBag=[],lastCat=-1;
+  function nextCat(){
+    if(!catBag.length){catBag=[0,1,2,3,4];for(let i=catBag.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[catBag[i],catBag[j]]=[catBag[j],catBag[i]];}if(catBag[0]===lastCat)[catBag[0],catBag[1]]=[catBag[1],catBag[0]];}
+    lastCat=catBag.shift();return lastCat;
+  }
+  function add(template){const node=document.getElementById(template).content.firstElementChild.cloneNode(true);if(template==='spaceCatTemplate'){const sprites=[...node.querySelectorAll('.space-cat')],pick=nextCat();sprites.forEach((sprite,i)=>{if(i!==pick)sprite.remove();});}scene.append(node);live.add(node);return node;}"""
 FRAMES="""  const memeFrames={
     success:{width:484,height:268,alt:'原創完成圖示',title:'這不是來了嗎',note:'檔案已建立，已觸發下載。'},
     failure:{width:520,height:281,alt:'原創失敗圖示',title:'失敗',note:'這麼挫屎的嗎？'}
@@ -25,16 +42,19 @@ def prepare(root):
     template=t.read_text(encoding='utf-8'); app=a.read_text(encoding='utf-8'); css=c.read_text(encoding='utf-8')
     icon=base64.b64encode((HERE/'assets/favicon.png').read_bytes()).decode('ascii')
     template=once(template,r'<link rel="icon" type="image/png" sizes="64x64" href="data:image/png;base64,[A-Za-z0-9+/=]+">',f'<link rel="icon" type="image/png" sizes="64x64" href="data:image/png;base64,{icon}">')
-    template=once(template,r'<template id="spaceCatTemplate">.*?</template>',ROCKET)
+    template=once(template,r'<template id="spaceCatTemplate">.*?</template>',flight_template())
     template=once(template,r'<title>PDF 大殺器｜V3\.1</title>','<title>PDF Toolman｜PDF 大殺器｜Store Preview</title>')
     template=once(template,r'<div class="version">V3\.1','<div class="version">Store Preview')
     app=once(app,r'  const memeFrames=\{.*?\n  \};\n',FRAMES)
     app=once(app,r'      const rgb=atob\(frame\.pixels\).*?ctx\.putImageData\(im,0,0\);\n',DRAW)
-    # Replace rainbow styling with a single-color propulsion trail, keeping animation geometry.
+    # Preserve original six-color rainbow; only adjust sprite dimensions and tail overlap.
     if '.space-rainbow' not in css: raise ValueError('Missing space theme')
-    css+='\n/* Store original rocket exhaust */\n.space-flight .space-rainbow{background:linear-gradient(90deg,transparent,#4a9b9e,#8eddd2);}\n'
+    app=once(app,r'  function add\(template\)\{const node=document\.getElementById\(template\)\.content\.firstElementChild\.cloneNode\(true\);scene\.append\(node\);live\.add\(node\);return node;\}',FLIGHT_ADD)
+    css+='\n/* Store flight sprites: outlined PNGs, rainbow overlaps behind sprite. */\n.space-flight{height:90px;isolation:isolate;}\n.space-flight .space-cat{width:auto;height:81px;max-width:129px;object-fit:contain;image-rendering:pixelated;pointer-events:none;position:relative;z-index:1;}\n.space-flight .space-rainbow{margin-right:-42px;position:relative;z-index:0;}\n@media(max-width:680px){.space-flight{height:72px;}.space-flight .space-cat{height:66px;max-width:103.5px;}.space-flight .space-rainbow{margin-right:-34px;}}\n' 
+    app=once(app,'const\\ MAX_CATS=6,MIN_GAP=76;','const MAX_CATS=6;')
+    app=once(app,'const\\ lo=10,hi=Math\\.floor\\(innerHeight\\-70\\);if\\(hi<lo\\)return\\ null;',"const compact=matchMedia('(max-width:680px)').matches,MIN_GAP=compact?88:106;\n    const lo=10,hi=Math.floor(innerHeight-(compact?82:100));if(hi<lo)return null;")
     if 'pixels:' in app or 'based on the supplied reference' in template: raise ValueError('Old art marker remains')
     for p,s in [(t,template),(a,app),(c,css)]:p.write_text(s,encoding='utf-8',newline='\n')
-    print('PASS: original Store logo, rocket, result cards; existing UI IDs preserved')
+    print('PASS: Store logo, five local flight sprites, result cards; existing UI IDs preserved')
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--root',type=Path,default=HERE.parent);prepare(p.parse_args().root)
