@@ -68,8 +68,30 @@ jobs:
           from pypdf import PdfWriter,PdfReader
           from playwright.sync_api import sync_playwright
           if not __debug__:raise RuntimeError('Assertions required')
-          if sys.platform=="linux":
-              assert set(os.listdir('/sys/class/net'))=={'lo'},'Expected isolated network namespace'
+          import socket,errno
+          def verify_isolation():
+              parent=sys.argv[2]
+              current=os.readlink('/proc/self/ns/net')
+              rows=Path('/proc/self/net/dev').read_text().splitlines()[2:]
+              names=[row.rsplit(':',1)[0].strip() for row in rows if row.strip()]
+              print('Network namespace: host',parent,'test',current,'interfaces',names,flush=True)
+              if not parent.startswith('net:[') or parent==current or names!=['lo']:
+                  raise RuntimeError('Expected distinct network namespace with only loopback')
+              # UDP connect performs a route lookup. No datagram or PDF is sent.
+              for family,address in [(socket.AF_INET,'192.0.2.1'),(socket.AF_INET6,'2001:db8::1')]:
+                  try:
+                      with socket.socket(family,socket.SOCK_DGRAM) as sock:
+                          result=sock.connect_ex((address,9))
+                  except OSError as exc:
+                      if family==socket.AF_INET6 and exc.errno==errno.EAFNOSUPPORT:
+                          print('IPv6 unsupported')
+                          continue
+                      raise
+                  print('Route check',address,errno.errorcode.get(result,result),flush=True)
+                  if result not in (errno.ENETUNREACH,errno.EHOSTUNREACH,errno.EADDRNOTAVAIL):
+                      raise RuntimeError('Outbound route available or isolation inconclusive')
+              print('PASS network namespace isolation',flush=True)
+          verify_isolation()
           sys.path.insert(0,'store/webview2')
           from transform import adapt
           html=adapt(Path(sys.argv[1]).read_bytes().decode()).encode()
@@ -117,9 +139,11 @@ jobs:
                       part=PdfReader(io.BytesIO(z.read(n)))
                       assert len(part.pages)==1 and int(part.pages[0].mediabox.width)==width
               browser.close()
+              verify_isolation()
               print('PASS offline Chromium: import, two thumbnails, merged PDF, split ZIP, simulated host acknowledgment')
           PYTEST
-          sudo unshare --net -- bash -ec 'ip link set lo up; exec runuser -u "$1" -- env HOME="$2" PATH="$3" LD_LIBRARY_PATH="$4" "$5" "$6" dist/index.html' _ "$(id -un)" "$HOME" "$PATH" "${LD_LIBRARY_PATH:-}" "$(command -v python)" "$RUNNER_TEMP/isolated.py"
+          host_ns=$(readlink /proc/self/ns/net)
+          sudo unshare --net -- bash -ec 'ip link set lo up; exec runuser -u "$1" -- env HOME="$2" PATH="$3" LD_LIBRARY_PATH="$4" "$5" "$6" dist/index.html "$7"' _ "$(id -un)" "$HOME" "$PATH" "${LD_LIBRARY_PATH:-}" "$(command -v python)" "$RUNNER_TEMP/isolated.py" "$host_ns"
           echo 'PASS: isolated Chromium import, thumbnails, merge and split with simulated save acknowledgment.' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
