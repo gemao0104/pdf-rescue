@@ -1,0 +1,317 @@
+name: PDF Toolman - MSIX install audit (test only)
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'MSIX version; final component 0'
+        default: '4.0.6.0'
+        required: true
+        type: string
+      refresh_lock:
+        description: 'Refresh outdated package-lock.json in CI; download and commit the generated lock, then disable this option'
+        default: true
+        required: true
+        type: boolean
+permissions:
+  contents: read
+jobs:
+  core:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.13'
+      - name: Store-only assets and manifest validation
+        run: |
+          python store/test_store.py
+          python store/prepare_store.py
+      - name: Refresh dependency lock (explicit workflow option)
+        if: inputs.refresh_lock
+        run: |
+          npm install --package-lock-only --ignore-scripts --omit=optional --no-audit --no-fund
+          git diff --exit-code -- package.json
+      - name: Locked dependency installation and audit
+        run: |
+          npm ci --ignore-scripts --omit=optional --no-audit --no-fund
+          npm audit --omit=dev --omit=optional --audit-level=moderate
+      - name: Export audited lockfile for source control
+        if: inputs.refresh_lock
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: store-audited-package-lock
+          path: package-lock.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: PDF core and actual browser verification
+        run: |
+          npm test
+          node build.cjs
+          python -m pip install -r tests/requirements.txt
+          python -m playwright install --with-deps chromium
+          python tests/browser_test.py
+          python store/webview2/test.py dist/index.html
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: webview-core-internal
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+  package:
+    env:
+      STORE_VERSION: ${{ inputs.version }}
+      PFN: GEMAO.PDF_ma6jagban61d6
+      SUBJECT: CN=C5B8F473-0523-40D2-AA63-43F09EEAD5AC
+    needs: core
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.13'
+      - name: Parse all Windows PowerShell test steps before building
+        shell: python
+        run: |
+          from pathlib import Path
+          import re,subprocess,textwrap
+          src=Path('.github/workflows/store-install.yml').read_text(encoding='utf-8-sig')
+          bodies=re.findall(r'(?m)^        shell: powershell\n(?:        timeout-minutes: \d+\n)?        run: \|\n((?:          [^\n]*\n?)+)',src)
+          assert len(bodies)==src.count('\n        shell: powershell\n')>=5
+          parser="$e=$null; $t=$null; [void][System.Management.Automation.Language.Parser]::ParseInput([Console]::In.ReadToEnd(),[ref]$t,[ref]$e); if($e.Count){$e | Format-List; exit 1}"
+          for body in bodies:
+              subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',parser],input=textwrap.dedent(body),text=True,check=True)
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: webview-core-internal
+          path: dist
+      - name: Windows browser verification tools
+        run: |
+          python -m pip install -r tests/requirements.txt
+          python -m playwright install chromium
+      - name: Acquire signed WebView2 SDK on build runner
+        shell: pwsh
+        run: |
+          $version = '1.0.3650.58'
+          $root = Join-Path $env:RUNNER_TEMP 'wv-sdk'
+          nuget install Microsoft.Web.WebView2 -Version $version -OutputDirectory $root -Source https://api.nuget.org/v3/index.json -DirectDownload -NonInteractive -PackageSaveMode nupkg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dir = Join-Path $root "Microsoft.Web.WebView2.$version"
+          nuget verify -Signatures (Join-Path $dir "Microsoft.Web.WebView2.$version.nupkg")
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "WVSDK=$dir" >> $env:GITHUB_ENV
+      - name: Check Evergreen Runtime on disposable runner
+        shell: pwsh
+        run: |
+          $runtime = Join-Path ${env:ProgramFiles(x86)} 'Microsoft/EdgeWebView/Application/*/msedgewebview2.exe'
+          if (!(Test-Path $runtime)) {
+            $installer = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer
+            $sig = Get-AuthenticodeSignature $installer
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,') { throw 'Invalid runtime signature' }
+            $proc = Start-Process -FilePath $installer -ArgumentList '/silent','/install' -PassThru -Wait
+            if ($proc.ExitCode) { throw "Evergreen setup: $($proc.ExitCode)" }
+          }
+      - name: Compile x64, verify integrity, run WebView2 and validate MSIX
+        env:
+          STORE_VERSION: ${{ inputs.version }}
+        shell: pwsh
+        run: |
+          python store/webview2/build.py --version "$env:STORE_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify unsigned identity and record expected payload hashes
+        shell: python
+        run: |
+          import os,hashlib,json,zipfile
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          def inspect_package(msix,version,publisher):
+              with zipfile.ZipFile(msix) as z:
+                  root=ET.fromstring(z.read('AppxManifest.xml'))
+                  ident=root.find('{*}Identity')
+                  app,=root.findall('./{*}Applications/{*}Application')
+                  assert [ident.get(k) for k in ('Name','Publisher','Version','ProcessorArchitecture')]==['GEMAO.PDF',publisher,version,'x64']
+                  assert app.get('Id')=='PDFRescue' and app.get('Executable')=='PDFToolman.exe'
+                  assert 'AppxSignature.p7x' not in z.namelist()
+                  assert len(z.namelist())==len(set(n.casefold() for n in z.namelist()))
+                  return {n:hashlib.sha256(z.read(n)).hexdigest() for n in ['PDFToolman.exe','index.html','SBOM.json','THIRD-PARTY-NOTICES.txt']}
+          assert __debug__
+          msix,=Path('webview-preview').glob('*.msix')
+          expected=inspect_package(msix,os.environ['STORE_VERSION'],os.environ['SUBJECT'])
+          work=Path(os.environ['RUNNER_TEMP'])/'toolman-install'
+          work.mkdir()
+          (work/'expected.json').write_text(json.dumps(expected),encoding='ascii')
+          (work/'test.msix').write_bytes(msix.read_bytes())
+      - name: Temporary test signature and current-user MSIX installation
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $work=Join-Path $env:RUNNER_TEMP 'toolman-install'
+          $msix=Join-Path $work 'test.msix'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable GitHub runner required' }
+          if (Get-AppxPackage -Name GEMAO.PDF -AllUsers) { throw 'Existing installation, refusing to modify' }
+          if (Test-Path "$env:LOCALAPPDATA\Packages\$env:PFN") { throw 'Pre-existing user data' }
+          $sdk=Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\*\x64\signtool.exe'
+          $tool=(Get-Item $sdk | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          if (!$tool) { throw 'Windows SDK SignTool missing' }
+          $cert=New-SelfSignedCertificate -Type Custom -Subject $env:SUBJECT -KeyUsage DigitalSignature -KeyExportPolicy NonExportable -HashAlgorithm SHA256 -KeyLength 2048 -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddHours(4) -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3','2.5.29.19={text}')
+          $id=$cert.Thumbprint
+          Set-Content "$work\thumb" $id -Encoding ASCII
+          & $tool sign /fd SHA256 /s My /sha1 $id $msix
+          if ($LASTEXITCODE -ne 0) { throw 'Signing failed' }
+          Export-Certificate -Cert $cert -FilePath "$work\public.cer" | Out-Null
+          Remove-Item "Cert:\CurrentUser\My\$id" -DeleteKey -Force
+          Import-Certificate -FilePath "$work\public.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          & $tool verify /pa /v $msix
+          if ($LASTEXITCODE -ne 0) { throw 'Signature verification failed' }
+          $sig=Get-AuthenticodeSignature -FilePath $msix
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $id) { throw 'Incorrect signer' }
+          $full="GEMAO.PDF_$($env:STORE_VERSION)_x64__ma6jagban61d6"
+          Set-Content "$work\target" $full -Encoding ASCII
+          Add-AppxPackage -Path $msix
+          $pkg=Get-AppxPackage -Name GEMAO.PDF
+          if ($pkg.PackageFullName -ne $full -or $pkg.PackageFamilyName -ne $env:PFN -or $pkg.Publisher -ne $env:SUBJECT -or $pkg.Status -ne 'Ok') { throw 'Package registration mismatch' }
+          $expected=Get-Content "$work\expected.json" -Raw | ConvertFrom-Json
+          foreach ($entry in $expected.PSObject.Properties) {
+            $file=Join-Path $pkg.InstallLocation $entry.Name
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $entry.Value) { throw "Payload mismatch $file" }
+          }
+          "PASS temporary signature, installed identity and four file hashes. $full" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Start menu registration and shell activation
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $aumid="$env:PFN!PDFRescue"
+          $exe=Join-Path (Get-AppxPackage -Name GEMAO.PDF).InstallLocation PDFToolman.exe
+          for ($i=0;$i -lt 20;$i++) {
+            $entry=Get-StartApps | Where-Object { $_.AppID -eq $aumid }
+            if ($entry) { break }
+            Start-Sleep 1
+          }
+          if (!$entry) { throw "Start entry absent: $aumid" }
+          if (Get-Process PDFToolman -ErrorAction SilentlyContinue) { throw 'Unexpected running instance' }
+          Start-Process explorer.exe -ArgumentList "shell:AppsFolder\$aumid"
+          for ($i=0;$i -lt 45;$i++) {
+            Start-Sleep 1
+            $app=Get-Process PDFToolman -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe -and $_.MainWindowTitle -like 'PDF Toolman*' } | Select-Object -First 1
+            if ($app) {
+              $child=Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe' AND ParentProcessId=$($app.Id)"
+              if ($child) { break }
+            }
+          }
+          if (!$app -or !$child) { throw 'No confirmed WebView2 window from Start activation' }
+          $null=$app.Handle
+          Start-Sleep 3
+          if (!$app.CloseMainWindow() -or !$app.WaitForExit(30000) -or $app.ExitCode -ne 0) { throw 'Normal shutdown failed' }
+          "PASS Start entry, shell activation, WebView2 process and normal shutdown" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Run the installed executable with synthetic pages
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $dir=New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\toolman-install\probe"
+          $exe=Join-Path (Get-AppxPackage -Name GEMAO.PDF).InstallLocation PDFToolman.exe
+          $env:TOOLMAN_CI_MODE='full'
+          $env:TOOLMAN_CI_PROBE='1'
+          $p=Start-Process -FilePath $exe -WorkingDirectory $dir.FullName -ArgumentList '--smoke-test' -PassThru
+          if (!$p.WaitForExit(120000)) { $p.Kill(); throw 'Installed preview timed out' }
+          Get-Content "$dir\probe.log"
+          if ($p.ExitCode -ne 0) { throw "Exit $($p.ExitCode)" }
+      - name: Verify saved PDF, ZIP and profile cleanup
+        shell: python
+        run: |
+          import sys,os
+          from pathlib import Path
+          sys.path.insert(0,'store/webview2')
+          from build import check_output
+          p=Path(os.environ['RUNNER_TEMP'])/'toolman-install'/'probe'
+          log=(p/'probe.log').read_text(encoding='ascii')
+          assert __debug__ and 'Session profile removed' in log and log.count('Save completed')==2
+          assert 'PAGE external_denied' not in log
+          check_output(p)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f:
+              print('PASS installed EXE direct smoke: two saves, PDF and ZIP contents, session cleanup.',file=f)
+      - name: WACK diagnostic on the installed package if the kit exists
+        shell: powershell
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference='Stop'
+          function Note([string]$line) {
+            Write-Host $line
+            $line | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          $kit=Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\App Certification Kit\appcert.exe'
+          if (!(Test-Path $kit)) {
+            Note 'WACK NOT RUN - kit unavailable on runner. Windows client validation required.'
+            Write-Host '::warning::WACK unavailable. Installation checks do not certify this package.'
+            exit 0
+          }
+          Note 'WACK diagnostic only. Manual XML review and Windows client validation required.'
+          $full=Get-Content "$env:RUNNER_TEMP\toolman-install\target"
+          $report=Join-Path $env:RUNNER_TEMP 'toolman-wack.xml'
+          $reset=Start-Process $kit -ArgumentList 'reset' -Wait -PassThru
+          if ($reset.ExitCode -ne 0) { throw 'WACK reset failed' }
+          $run=Start-Process $kit -ArgumentList "test -packagefullname $full -reportoutputpath `"$report`"" -Wait -PassThru
+          Note "WACK exit $($run.ExitCode)"
+          if (!(Test-Path $report)) { throw 'WACK did not write a report' }
+          [xml]$doc=Get-Content $report -Raw
+          if (!$doc.DocumentElement -or $run.ExitCode -ne 0) { throw 'Review WACK failure or invalid XML' }
+          Note 'WACK report generated. Review the overall result and each failure before release.'
+      - name: Uninstall exact test version and remove temporary trust
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $dir=Join-Path $env:RUNNER_TEMP 'toolman-install'
+          $issues=@()
+          $target="GEMAO.PDF_$($env:STORE_VERSION)_x64__ma6jagban61d6"
+          try {
+            if ((Test-Path "$dir\target") -and (Get-Content "$dir\target") -eq $target) {
+              $pkg=Get-AppxPackage -Name GEMAO.PDF | Where-Object { $_.PackageFullName -eq $target }
+              if ($pkg) {
+                $exe=Join-Path $pkg.InstallLocation PDFToolman.exe
+                Get-Process PDFToolman -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Stop-Process -Force
+                Remove-AppxPackage -Package $target
+              }
+              if (Get-AppxPackage -Name GEMAO.PDF | Where-Object { $_.PackageFullName -eq $target }) { throw 'Package still registered' }
+              $paths=@("$env:LOCALAPPDATA\Packages\$env:PFN","$env:LOCALAPPDATA\GEMAO\PDFToolman")
+              foreach ($path in $paths) {
+                if ((Test-Path $path) -and (Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop)) { $issues+="Residual entries: $path" }
+              }
+              'Checked package removal and known data folders.' | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            }
+          } catch { $issues+=$_.Exception.Message }
+          if (Test-Path "$dir\thumb") {
+            $id=Get-Content "$dir\thumb"
+            if ($id -notmatch '^[A-Fa-f0-9]{40}$') { throw 'Invalid test certificate thumbprint' }
+            foreach ($store in @('LocalMachine\TrustedPeople','CurrentUser\My')) {
+              try {
+                $path="Cert:\$store\$id"
+                if (Test-Path $path) {
+                  if ($store -eq 'CurrentUser\My') { Remove-Item $path -DeleteKey -Force }
+                  else { Remove-Item $path -Force }
+                }
+                if (Test-Path $path) { throw "Certificate remains in $store" }
+              } catch { $issues+=$_.Exception.Message }
+            }
+          }
+          if (Test-Path $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+          if ($issues.Count) { throw ($issues -join ' | ') }
+          'Cleanup finished. No Store submission or production signing.' | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Retain WACK XML only when generated
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Toolman-WACK-review
+          path: ${{ runner.temp }}/toolman-wack.xml
+          if-no-files-found: ignore
+          retention-days: 3
