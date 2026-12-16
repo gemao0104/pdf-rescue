@@ -142,7 +142,10 @@ _host_ids={}
 def traffic(events,names):
     # Only aggregate fields. Never persist URLs, query strings, IPs or headers.
     from urllib.parse import urlsplit
-    groups=('microsoft.com','msedge.net','windows.com','windows.net','bing.com',
+    # Specific labels precede their parent. Never emit an arbitrary host string.
+    groups=('smartscreen.microsoft.com','smartscreen-prod.microsoft.com',
+            'events.data.microsoft.com','config.edge.skype.com',
+            'edge.microsoft.com','microsoft.com','msedge.net','windows.com','windows.net','bing.com',
             'microsoftonline.com','live.com','office.com','digicert.com','googleapis.com')
     pairs=Counter();urls=Counter();verbs=Counter();sizes=Counter();observed=Counter()
     for e in events:
@@ -202,7 +205,19 @@ def matrix(runs):
         for rec in obs['host_methods']:
             key=(rec['group'],rec['host_id'],rec['method'])
             rows.setdefault(key,{})[label]=rec['count']
+    saving={'merge','split','full'}
+    controls={'idle_before','preview','idle_after'}
+    usable=not missing and set(runs)==saving|controls
+    matches=[]
+    if usable:
+        for (group,host_id,method),counts in sorted(rows.items()):
+            if method=='POST' and all(counts.get(k,0)>0 for k in saving) and not any(counts.get(k,0) for k in controls):
+                matches.append(dict(host_id=host_id,domain_suffix=group,
+                                    matches_smartscreen_suffix=group in ('smartscreen.microsoft.com','smartscreen-prod.microsoft.com')))
+    print('POST comparison (domain suffix only): '+json.dumps(matches if usable else 'inconclusive'),flush=True)
     return {'order':list(runs),'insufficient':missing,
+            'save_only_posts':matches if usable else None,
+            'classification':'Known suffixes only. Not a payload test. Anonymous host IDs reset every build.',
             'rows':[dict(group=g,host_id=h,method=m,counts=[None if label in missing else vals.get(label,0) for label in runs])
                     for (g,h,m),vals in sorted(rows.items())],
             'limits':'Host IDs are valid within one build only. URL job counts do not prove uploads or delivery. No payload collection.'}
