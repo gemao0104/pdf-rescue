@@ -18,6 +18,16 @@ def probe():
     s=(HERE/'probe.js').read_text(encoding='utf8').replace('TEST_PDF',base64.b64encode(stream.getvalue()).decode())
     return 'static constexpr wchar_t Probe[]=LR"probe('+s+')probe";\n'
 
+def validate_dpi(raw):
+    root=ET.fromstring(raw)
+    ns={'v3':'urn:schemas-microsoft-com:asm.v3','old':'http://schemas.microsoft.com/SMI/2005/WindowsSettings','new':'http://schemas.microsoft.com/SMI/2016/WindowsSettings'}
+    ws,=root.findall('v3:application/v3:windowsSettings',ns)
+    if ws.findtext('old:dpiAware',namespaces=ns)!='true/pm' or ws.findtext('new:dpiAwareness',namespaces=ns)!='PerMonitorV2,PerMonitor':
+        raise ValueError('Unexpected DPI policy')
+    level,=root.findall('.//v3:requestedExecutionLevel',ns)
+    if level.get('level')!='asInvoker' or level.get('uiAccess')!='false':
+        raise ValueError('Unexpected execution policy')
+
 def compile_host(work,stage,sdk):
     vs=Path(os.environ['ProgramFiles(x86)'])/'Microsoft Visual Studio/Installer/vswhere.exe'
     path=subprocess.check_output([str(vs),'-latest','-products','*','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-property','installationPath'],text=True).strip()
@@ -36,7 +46,14 @@ def compile_host(work,stage,sdk):
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
 <assemblyIdentity version="4.0.0.0" processorArchitecture="amd64" name="GEMAO.PDFToolman" type="win32"/>
 <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo>
+<application xmlns="urn:schemas-microsoft-com:asm.v3">
+  <windowsSettings>
+    <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+    <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2,PerMonitor</dpiAwareness>
+  </windowsSettings>
+</application>
 </assembly>''',encoding='ascii')
+    validate_dpi((work/'launcher.manifest').read_bytes())
     flags='/nologo /c /O2 /MT /utf-8 /DUNICODE /D_UNICODE /GS /guard:cf /D_WIN32_WINNT=0x0A00'
     commands=['@echo off',f'call "{vc}"','rc.exe /nologo /fo launcher.res launcher.rc',
       f'cl.exe {flags} /TC /std:c17 /W4 /WX gate.c',
@@ -45,6 +62,9 @@ def compile_host(work,stage,sdk):
     (work/'compile.cmd').write_bytes((commands[0]+'\r\n'+'\r\nif errorlevel 1 exit /b 1\r\n'.join(commands[1:])+'\r\nexit /b %errorlevel%\r\n').encode('ascii'))
     subprocess.run(['cmd.exe','/d','/c','compile.cmd'],cwd=work,check=True,timeout=240)
     shutil.copyfile(work/native.EXE,stage/native.EXE)
+    if (work/'launcher.manifest').read_bytes() not in (stage/native.EXE).read_bytes():
+        raise RuntimeError('Missing embedded DPI manifest bytes')
+    print('PASS embedded manifest matches PerMonitorV2 configuration')
     native.validate_icon(stage/native.EXE,icon)
     native.verify_integrity_gate(stage)
 

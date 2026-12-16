@@ -294,7 +294,13 @@ extern "C" int run_view(HINSTANCE inst,HANDLE file,BOOL test){
     GUID id{};wchar_t unique[48];
     if(FAILED(CoCreateGuid(&id))||!StringFromGUID2(id,unique,48))return 3;
     profile=fs::path(base.str())/L"GEMAO"/L"PDFToolman"/unique;
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // Set by the embedded application manifest before this thread starts.
+    if(smoke){
+        if(!AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(),DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)){
+            trace("DPI context mismatch");return 65;
+        }
+        trace("DPI PerMonitorV2 verified");
+    }
     WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=inst;wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     wc.hIcon=LoadIconW(inst,MAKEINTRESOURCEW(101));wc.lpszClassName=L"GemaoToolman";
     if(!RegisterClassW(&wc))return 3;
