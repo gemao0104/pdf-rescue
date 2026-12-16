@@ -1,0 +1,120 @@
+"""Phase 2, run on a clean x64 Windows runner from the repository root."""
+from pathlib import Path
+import base64, hashlib,io,os,shutil,sys,subprocess,tempfile,zipfile,argparse,json
+from xml.etree import ElementTree as ET
+from pypdf import PdfWriter,PdfReader
+from transform import prepare
+HERE=Path(__file__).resolve().parent
+sys.path.insert(0,str(HERE.parent))
+import package_store as pkg
+import native_helpers as native
+SDK='1.0.3650.58'
+
+def probe():
+    w=PdfWriter()
+    for width in [216,320]:w.add_blank_page(width,height=420)
+    stream=io.BytesIO();w.write(stream)
+    s=(HERE/'probe.js').read_text(encoding='utf8').replace('TEST_PDF',base64.b64encode(stream.getvalue()).decode())
+    return 'static constexpr wchar_t Probe[]=LR"probe('+s+')probe";\n'
+
+def compile_host(work,stage,sdk):
+    vs=Path(os.environ['ProgramFiles(x86)'])/'Microsoft Visual Studio/Installer/vswhere.exe'
+    path=subprocess.check_output([str(vs),'-latest','-products','*','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-property','installationPath'],text=True).strip()
+    vc=Path(path)/'VC/Auxiliary/Build/vcvars64.bat'
+    if not vc.is_file():raise RuntimeError('VS x64 build tools missing')
+    inc=sdk/'build/native/include'
+    lib=sdk/'build/native/x64/WebView2LoaderStatic.lib'
+    if not lib.exists() or not (inc/'WebView2.h').exists():raise RuntimeError('Missing WebView2 native SDK')
+    for name in ['gate.c','window.cpp']:shutil.copyfile(HERE/name,work/name)
+    (work/'probe.h').write_bytes(probe().encode())
+    (work/'expected_html.h').write_text(native.expected_html_header(stage/'index.html'),encoding='ascii')
+    icon=native.multi_ico((work/'icon.ico').read_bytes())
+    (work/'launcher.ico').write_bytes(icon)
+    (work/'launcher.rc').write_text('101 ICON "launcher.ico"\n1 24 "launcher.manifest"\n',encoding='ascii')
+    (work/'launcher.manifest').write_text('''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+<assemblyIdentity version="4.0.0.0" processorArchitecture="amd64" name="GEMAO.PDFToolman" type="win32"/>
+<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo>
+</assembly>''',encoding='ascii')
+    flags='/nologo /c /O2 /MT /utf-8 /DUNICODE /D_UNICODE /GS /guard:cf /D_WIN32_WINNT=0x0A00'
+    commands=['@echo off',f'call "{vc}"','rc.exe /nologo /fo launcher.res launcher.rc',
+      f'cl.exe {flags} /TC /std:c17 /W4 /WX gate.c',
+      f'cl.exe {flags} /TP /EHsc /std:c++17 /W4 /I"{inc}" window.cpp',
+      f'link.exe /nologo /MACHINE:X64 /SUBSYSTEM:WINDOWS /OUT:PDFToolman.exe /MANIFEST:NO /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /CETCOMPAT /GUARD:CF gate.obj window.obj launcher.res "{lib}" shell32.lib user32.lib ole32.lib oleaut32.lib bcrypt.lib shlwapi.lib comdlg32.lib advapi32.lib version.lib uuid.lib gdi32.lib']
+    (work/'compile.cmd').write_bytes((commands[0]+'\r\n'+'\r\nif errorlevel 1 exit /b 1\r\n'.join(commands[1:])+'\r\nexit /b %errorlevel%\r\n').encode('ascii'))
+    subprocess.run(['cmd.exe','/d','/c','compile.cmd'],cwd=work,check=True,timeout=240)
+    shutil.copyfile(work/native.EXE,stage/native.EXE)
+    native.validate_icon(stage/native.EXE,icon)
+    native.verify_integrity_gate(stage)
+
+def check_output(folder):
+    merged=PdfReader(folder/'probe.pdf')
+    assert [int(p.mediabox.width) for p in merged.pages]==[216,320]
+    assert merged.metadata.creator=='PDF Toolman 4.0'
+    with zipfile.ZipFile(folder/'probe.zip') as z:
+        assert z.testzip() is None and len(z.namelist())==2
+        for i,name in enumerate(sorted(z.namelist())):
+            part=PdfReader(io.BytesIO(z.read(name)))
+            assert len(part.pages)==1 and int(part.pages[0].mediabox.width)==[216,320][i]
+    print('PASS merge, split ZIP, metadata and saved bytes')
+
+def check_map(target):
+    with zipfile.ZipFile(target) as z:
+        root=ET.fromstring(z.read('AppxBlockMap.xml'))
+        assert root.get('HashMethod','').endswith('#sha256')
+        names=set()
+        for e in root.findall('{*}File'):
+            name=e.get('Name').replace(chr(92),'/')
+            assert name not in names
+            names.add(name)
+            data=z.read(name)
+            blocks=e.findall('{*}Block')
+            assert len(data)==int(e.get('Size')) and len(blocks)==(len(data)+65535)//65536
+            for i,b in enumerate(blocks):
+                assert hashlib.sha256(data[i*65536:i*65536+65536]).digest()==base64.b64decode(b.get('Hash'))
+        assert names==set(z.namelist())-{'AppxBlockMap.xml','[Content_Types].xml'}
+
+def main(dist,out,version):
+    if os.name!='nt' or not __debug__:raise RuntimeError('Windows x64 with assertions required')
+    cfg=pkg.load_identity()
+    xml=pkg.manifest(cfg['name'],cfg['publisher'],cfg['publisher_display_name'],version)
+    native.verify_hashes(dist)
+    sdk=Path(os.environ['WVSDK']).resolve()
+    assert sdk.name.lower()=='microsoft.web.webview2.'+SDK
+    license_file=next(p for p in sdk.iterdir() if p.name.lower() in ['license.txt','license','license.md'])
+    with tempfile.TemporaryDirectory() as td:
+        root=Path(td);stage=root/'stage';work=root/'work';stage.mkdir();work.mkdir()
+        for f in ['index.html','THIRD-PARTY-NOTICES.txt','SBOM.json']:shutil.copyfile(dist/f,stage/f)
+        shutil.copyfile(dist/'PDF 大殺器.ico',work/'icon.ico')
+        prepare(stage,version,license_file,SDK)
+        tested=native.sha(stage/'index.html')
+        compile_host(work,stage,sdk)
+        native.verify_windows_pdf(stage)
+        print('Starting WebView2 smoke test',flush=True)
+        try:
+            subprocess.run([str(stage/native.EXE),'--smoke-test'],cwd=work,check=True,timeout=115,
+                           env={**os.environ,'TOOLMAN_CI_PROBE':'1'})
+        finally:
+            log=work/'probe.log'
+            if log.exists():print(log.read_text(encoding='ascii'),flush=True)
+        check_output(work)
+        assert tested==native.sha(stage/'index.html')
+        (stage/'AppxManifest.xml').write_bytes(xml)
+        (stage/'Assets').mkdir()
+        for n in ['Square44x44Logo','Square150x150Logo','Wide310x150Logo','StoreLogo']:
+            shutil.copyfile(HERE.parent/'assets'/f'{n}.png',stage/'Assets'/f'{n}.png')
+        target=root/'PDF-Toolman-WebView2-preview-x64.msix'
+        subprocess.run([str(pkg.find_makeappx()),'pack','/d',str(stage),'/p',str(target),'/o'],check=True)
+        pkg.verify_package_contents(target,stage);check_map(target)
+        out.mkdir(exist_ok=False)
+        shutil.copyfile(target,out/target.name)
+        (out/'SHA256SUMS.txt').write_text(native.sha(target)+'  '+target.name+'\n',encoding='ascii')
+        (out/'PREVIEW.txt').write_text('Unsigned x64 WebView2 preview. Not installed, WACK-tested or submitted. No sensitive documents.\n',encoding='ascii')
+        with zipfile.ZipFile(out/'PDF-Toolman-WebView2-unpacked-test.zip','w',zipfile.ZIP_DEFLATED) as z:
+            for n in [native.EXE,'index.html','THIRD-PARTY-NOTICES.txt','SBOM.json']:z.write(stage/n,n)
+        with (out/'SHA256SUMS.txt').open('a',encoding='ascii') as f:
+            for p in out.glob('*.zip'):f.write(native.sha(p)+'  '+p.name+'\n')
+if __name__=='__main__':
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--version',required=True)
+    main(Path('dist').resolve(),Path('webview-preview').resolve(),parser.parse_args().version)
