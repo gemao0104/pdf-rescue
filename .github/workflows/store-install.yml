@@ -4,7 +4,7 @@ on:
     inputs:
       version:
         description: 'MSIX version; final component 0'
-        default: '4.0.6.0'
+        default: '4.0.7.0'
         required: true
         type: string
       refresh_lock:
@@ -290,12 +290,13 @@ jobs:
           from build import check_output
           p=Path(os.environ['RUNNER_TEMP'])/'toolman-install'/'probe'
           log=(p/'probe.log').read_text(encoding='ascii')
+          assert 'DPI PerMonitorV2 verified' in log.splitlines(), 'No PerMonitorV2 evidence'
           assert log.splitlines().count('Installed package identity verified')==1, 'No package identity evidence'
           assert __debug__ and 'Session profile removed' in log and log.count('Save completed')==2
           assert 'PAGE external_denied' not in log
           check_output(p)
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f:
-              print('PASS shell-activated package with verified identity: two saves, PDF and ZIP contents, session cleanup.',file=f)
+              print('PASS PerMonitorV2, shell-activated package with verified identity: two saves, PDF and ZIP contents, session cleanup.',file=f)
       - name: WACK diagnostic on the installed package if the kit exists
         shell: powershell
         timeout-minutes: 15
@@ -322,6 +323,43 @@ jobs:
           [xml]$doc=Get-Content $report -Raw
           if (!$doc.DocumentElement -or $run.ExitCode -ne 0) { throw 'Review WACK failure or invalid XML' }
           Note 'WACK report generated. Review the overall result and each failure before release.'
+      - name: Read WACK verdict and verify the tested build
+        shell: python
+        run: |
+          import os,json,collections
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          temp=Path(os.environ['RUNNER_TEMP'])
+          report=temp/'toolman-wack.xml'
+          def note(text):
+              print(text,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as stream:
+                  print(text+'\n',file=stream)
+          if not report.exists():
+              raise SystemExit('WACK unavailable: no report for this run')
+          root=ET.parse(report).getroot()
+          tests=root.findall('./REQUIREMENTS/REQUIREMENT/TEST')
+          def result(t):return (t.findtext('RESULT') or 'UNKNOWN').strip().upper()
+          total=root.get('OVERALL_RESULT','UNKNOWN').strip().upper()
+          counts=collections.Counter(map(result,tests))
+          note('WACK overall **'+total+'**. '+str(len(tests))+' tests. '+str(dict(counts)))
+          for t in tests:
+              if result(t)!='PASS' or t.get('INDEX')=='92':
+                  note('#'+t.get('INDEX','?')+' '+t.get('NAME','?')+' = '+result(t))
+                  for msg in t.findall('./MESSAGES/MESSAGE'):
+                      note(msg.get('TEXT','')[:400])
+          identity,=root.findall('.//Package/Identity')
+          if [identity.get(k) for k in ['Name','Publisher','Version','ProcessorArchitecture']]!=['GEMAO.PDF',os.environ['SUBJECT'],os.environ['STORE_VERSION'],'x64']:
+              raise SystemExit('Wrong WACK target')
+          expected=json.loads((temp/'toolman-install'/'expected.json').read_text(encoding='ascii'))
+          for n in ['PDFToolman.exe','index.html']:
+              f,=[e for e in root.findall('.//StaticProperties/Files/File') if e.get('Name')==n]
+              if f.get('Sha256','').lower()!=expected[n].lower():raise SystemExit('WACK file mismatch: '+n)
+          if root.get('PARTIAL_RUN')!='FALSE' or not any(t.get('NAME')=='DPIAwarenessValidation' and t.get('OPTIONAL')=='FALSE' for t in tests):
+              raise SystemExit('Incomplete WACK or missing required DPI check')
+          if total not in ('PASS','PASSED') or set(counts)!={'PASS'}:
+              raise SystemExit('WACK requires review. See summary and XML.')
+          note('PASS WACK on test build only. Release validation still required.')
       - name: Uninstall exact test version and remove temporary trust
         if: always()
         shell: powershell
