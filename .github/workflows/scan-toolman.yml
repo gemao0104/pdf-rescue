@@ -1,0 +1,91 @@
+name: PDF Toolman - Defender audit (existing artifact only)
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: 'SHA256 prefix from Actions, or full digest (without sha256:)'
+        required: true
+        type: string
+        default: '77a21241'
+permissions:
+  actions: read
+jobs:
+  audit:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Check existing ZIP and its components without running the app
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ inputs.digest }}
+        run: |
+          import os,subprocess,json,re,hashlib,tempfile,zipfile
+          from pathlib import Path
+          summary=Path(os.environ['GITHUB_STEP_SUMMARY'])
+          def log(msg):
+              print(msg,flush=True)
+              with summary.open('a',encoding='utf8') as w:w.write(msg+'\n\n')
+          def check(cond,reason):
+              if not cond:raise SystemExit(reason)
+          def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+          def gh(url):
+              return subprocess.check_output(['gh','api',url],timeout=90)
+          def ps(cmd):
+              return subprocess.check_output(['powershell.exe','-NoProfile','-NonInteractive','-Command',"$ErrorActionPreference='Stop';"+cmd],text=True,timeout=120).strip()
+          base='repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts'
+          prefix=os.environ['PREFIX'].strip().lower()
+          check(re.fullmatch('[a-f0-9]{8,64}',prefix),'Invalid digest')
+          name='PDF-Toolman-WebView2-unsigned-preview'
+          items=json.loads(gh(base+'?per_page=100&name='+name))['artifacts']
+          found=[i for i in items if i['name']==name and not i['expired'] and (i.get('digest') or '').startswith('sha256:'+prefix)]
+          check(len(found)==1,'No unique live artifact in the latest 100. Check digest or expiration.')
+          a=found[0]
+          check(0<a['size_in_bytes']<32*1024**2,'Unexpected archive size')
+          log('Run '+str(a['workflow_run']['id'])+' / commit '+a['workflow_run']['head_sha']+' / '+a['digest'])
+          log('Status is INCONCLUSIVE unless the final completion line appears.')
+          ps("if(!(Get-MpComputerStatus).AntivirusEnabled){throw 'Defender unavailable'}")
+          ps("Update-MpSignature")
+          status=json.loads(ps('Get-MpComputerStatus | Select-Object AntivirusEnabled,AMServiceEnabled,AntivirusSignatureVersion,AntivirusSignatureAge,AMRunningMode | ConvertTo-Json -Compress'))
+          log('Defender: '+json.dumps(status))
+          check(status['AntivirusEnabled'] and status['AMServiceEnabled'] and status['AMRunningMode']=='Normal' and status['AntivirusSignatureAge']<=1,'No active up-to-date Defender')
+          scanner=Path(os.environ['ProgramFiles'])/'Windows Defender'/'MpCmdRun.exe'
+          check(scanner.is_file(),'Defender scanner missing')
+          start=ps('(Get-Date).ToUniversalTime().ToString("o")')
+          os.environ['SCAN_START']=start
+          def scan(p):
+              h=sha(p)
+              log('Scan '+p.name+' / SHA256 '+h)
+              ret=subprocess.run([str(scanner),'-Scan','-ScanType','3','-File',str(p)],timeout=150)
+              check(ret.returncode==0 and p.is_file() and sha(p)==h,'Scan failed, file quarantined or modified')
+          def extract(archive,dest,names):
+              dest.mkdir()
+              with zipfile.ZipFile(archive) as z:
+                  for n in names:
+                      entries=[i for i in z.infolist() if i.filename==n]
+                      check(len(entries)==1 and 0<entries[0].file_size<32*1024**2,'Unexpected archive structure')
+                      path=dest/n
+                      path.write_bytes(z.read(entries[0]))
+                      scan(path)
+          with tempfile.TemporaryDirectory() as tmp:
+              root=Path(tmp)
+              try:
+                  raw=gh(base+'/'+str(a['id'])+'/zip')
+                  os.environ.pop('GH_TOKEN',None)
+                  check('sha256:'+hashlib.sha256(raw).hexdigest()==a['digest'],'Artifact digest mismatch')
+                  outer=root/'original.zip'
+                  outer.write_bytes(raw)
+                  scan(outer)
+                  bundle='PDF-Toolman-WebView2-preview-x64.msix'
+                  test='PDF-Toolman-WebView2-unpacked-test.zip'
+                  extract(outer,root/'artifacts',[bundle,test])
+                  for file,folder in [(bundle,'msix'),(test,'unpacked')]:
+                      extract(root/'artifacts'/file,root/folder,['PDFToolman.exe','index.html'])
+                  for n in ['PDFToolman.exe','index.html']:
+                      check(sha(root/'msix'/n)==sha(root/'unpacked'/n),'Different payloads')
+              finally:
+                  events=ps("$t=[datetimeoffset]::Parse($env:SCAN_START).LocalDateTime; @(Get-MpThreatDetection | Where-Object { $_.InitialDetectionTime -ge $t } | Select-Object ThreatID,ActionSuccess) | ConvertTo-Json -Compress")
+                  if events:
+                      log('Detection during scan window: '+events)
+                      raise SystemExit('Defender detected a threat. Stop and investigate.')
+          log('COMPLETE: No Defender detection reported in this scan. Chrome verdict remains unresolved.')
