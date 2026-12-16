@@ -92,13 +92,13 @@ def page_summary(log):
     counts=Counter(log.splitlines())
     return {k:counts['PAGE '+k] for k in ['document','blob','data','local_denied','external_denied','navigation_denied','popup_denied']}
 
-def run(exe,work,idle=False):
+def run(exe,work,idle=False,mode='full'):
     raw=work/'netlog.json'
     tcp=TCP()
     env={**os.environ,'TOOLMAN_CI_PROBE':'1','WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS':f'--log-net-log="{raw}"'}
     try:
         env.pop('TOOLMAN_CI_IDLE',None)
-        if idle:env['TOOLMAN_CI_IDLE']='1'
+        env['TOOLMAN_CI_MODE']='idle' if idle else mode
         start=time.monotonic()
         with subprocess.Popen([str(exe),'--smoke-test'],cwd=work,env=env) as proc:
             try:
@@ -137,12 +137,14 @@ def review(report,log):
     report['review']=reasons
     report['scope']='Synthetic test only. TCP values count snapshots, not connections. Runtime event counts may include background operations. No packet capture or proof of zero egress.'
 
+# An opaque ordinal identifies the same hostname within this one build.
+_host_ids={}
 def traffic(events,names):
     # Only aggregate fields. Never persist URLs, query strings, IPs or headers.
     from urllib.parse import urlsplit
     groups=('microsoft.com','msedge.net','windows.com','windows.net','bing.com',
             'microsoftonline.com','live.com','office.com','digicert.com','googleapis.com')
-    urls=Counter();verbs=Counter();sizes=Counter();observed=Counter()
+    pairs=Counter();urls=Counter();verbs=Counter();sizes=Counter();observed=Counter()
     for e in events:
         name=names.get(e.get('type'))
         fields=e.get('params') or {}
@@ -164,8 +166,12 @@ def traffic(events,names):
         group=next((g for g in groups if host==g or host.endswith('.'+g)),'other')
         urls[group]+=1
         verb=fields.get('method')
-        verbs[verb if verb in ('GET','POST','HEAD','PUT','PATCH','DELETE','OPTIONS') else 'other']+=1
-    return {'url_job_groups':dict(urls),'url_job_methods':dict(verbs),
+        method=verb if verb in ('GET','POST','HEAD','PUT','PATCH','DELETE','OPTIONS') else 'other'
+        verbs[method]+=1
+        code=_host_ids.setdefault(host,'H%03d'%(len(_host_ids)+1))
+        pairs[(group,code,method)]+=1
+    return {'host_methods':[dict(group=g,host_id=h,method=m,count=v) for (g,h,m),v in sorted(pairs.items())],
+            'url_job_groups':dict(urls),'url_job_methods':dict(verbs),
             'reported_bytes':dict(sizes),'events_with_byte_count':dict(observed)}
 
 def compare(before,active,after):
@@ -183,3 +189,20 @@ def compare(before,active,after):
             'child_nonloopback_snapshot_counts':[x['child_nonloopback'] for x in sampled],
             'seconds':[r['seconds'] for r in tests],
             'limits':'One sequence. Groups are suffix buckets, not verified attribution. No payload inspection. Empty groups do not establish absence of traffic.'}
+
+def matrix(runs):
+    rows={}
+    missing=[]
+    for label,report in runs.items():
+        rt=report['runtime_events']
+        obs=rt.get('observations',{})
+        if rt.get('coverage')!='parsed' or not obs.get('host_methods'):
+            missing.append(label)
+            continue
+        for rec in obs['host_methods']:
+            key=(rec['group'],rec['host_id'],rec['method'])
+            rows.setdefault(key,{})[label]=rec['count']
+    return {'order':list(runs),'insufficient':missing,
+            'rows':[dict(group=g,host_id=h,method=m,counts=[None if label in missing else vals.get(label,0) for label in runs])
+                    for (g,h,m),vals in sorted(rows.items())],
+            'limits':'Host IDs are valid within one build only. URL job counts do not prove uploads or delivery. No payload collection.'}

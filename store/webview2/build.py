@@ -133,7 +133,33 @@ def main(dist,out,version):
             network_check.review(idle,text)
             idle['scope']='Idle control, no PDF import or export'
             return idle
+        def stage_test(mode):
+            folder=root/mode
+            folder.mkdir()
+            print('Isolated test: '+mode,flush=True)
+            try:
+                r=network_check.run(stage/native.EXE,folder,mode=mode)
+            finally:
+                log=folder/'probe.log'
+                if log.exists():print(log.read_text(encoding='ascii'),flush=True)
+            text=log.read_text(encoding='ascii')
+            assert 'Session profile removed' in text
+            network_check.review(r,text)
+            r['scope']=mode+' only after synthetic import and thumbnail rendering'
+            assert text.count('Save completed')==(0 if mode=='preview' else 1)
+            pdf=folder/'probe.pdf';archive=folder/'probe.zip'
+            assert pdf.exists()==(mode=='merge') and archive.exists()==(mode=='split')
+            if mode=='preview':assert 'Preview only ready' in text and 'DownloadStarting event' not in text
+            if mode=='merge':assert [int(pg.mediabox.width) for pg in PdfReader(pdf).pages]==[216,320]
+            if mode=='split':
+                with zipfile.ZipFile(archive) as z:
+                    assert z.testzip() is None and len(z.namelist())==2
+                    for i,name in enumerate(sorted(z.namelist())):
+                        part=PdfReader(io.BytesIO(z.read(name)))
+                        assert len(part.pages)==1 and int(part.pages[0].mediabox.width)==[216,320][i]
+            return r
         before=control('idle-before')
+        isolated={mode:stage_test(mode) for mode in ['preview','merge','split']}
         print('Starting WebView2 smoke test',flush=True)
         try:
             report=network_check.run(stage/native.EXE,work)
@@ -147,6 +173,8 @@ def main(dist,out,version):
         check_output(work)
         after=control('idle-after')
         report['comparison']=network_check.compare(before,report,after)
+        report['isolated']=isolated
+        report['method_matrix']=network_check.matrix({'idle_before':before,**isolated,'full':report,'idle_after':after})
         report['idle_before']=before
         report['idle_after']=after
         print('Idle comparison: '+json.dumps(report['comparison']),flush=True)

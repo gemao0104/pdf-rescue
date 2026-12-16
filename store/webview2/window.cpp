@@ -20,7 +20,7 @@ constexpr wchar_t Prefix[]=L"blob:https://toolman.invalid/";
 constexpr wchar_t Title[]=L"PDF Toolman  |  PDF 大殺器";
 constexpr UINT SAVE=WM_APP+1, FAIL=WM_APP+2;
 static HWND win;
-static bool baseline=false;
+static wstring modeScript;
 static bool smoke, loading=true, polling, initial=true;
 static int exitCode=0;
 static fs::path profile;
@@ -231,7 +231,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
         if(w==1){failed(HRESULT_FROM_WIN32(ERROR_TIMEOUT));return 0;}
         if(w==2 && !polling && web){
             polling=true;
-            const wstring script=baseline?wstring(L"window.toolmanIdle=true;")+Probe:wstring(Probe);
+            const wstring script=modeScript+Probe;
             if(FAILED(web->ExecuteScript(script.c_str(),Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
                 [](HRESULT hr,LPCWSTR result)->HRESULT{
                     polling=false;
@@ -239,6 +239,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
                     static wstring last;
                     if(last!=result){
                         last=result;
+                        if(last==L"15")trace("Preview only ready");
                         if(last==L"14")trace("Idle control ready");
                         if(last==L"10")trace("Waiting for PDF worker");
                         if(last==L"11")trace("Waiting for thumbnails");
@@ -272,7 +273,17 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
 }
 extern "C" int run_view(HINSTANCE inst,HANDLE file,BOOL test){
     smoke=test!=FALSE;
-    baseline=smoke && GetEnvironmentVariableW(L"TOOLMAN_CI_IDLE",nullptr,0)>0;
+    if(smoke){
+        wchar_t choice[32]={};
+        DWORD len=GetEnvironmentVariableW(L"TOOLMAN_CI_MODE",choice,32);
+        if(len>=32)return 4;
+        const wstring mode(choice);
+        if(mode==L"idle")modeScript=L"window.toolmanIdle=true;";
+        else if(mode==L"preview")modeScript=L"window.tmMode='preview';";
+        else if(mode==L"merge")modeScript=L"window.tmMode='merge';";
+        else if(mode==L"split")modeScript=L"window.tmMode='split';";
+        else if(mode!=L"full")return 4;
+    }
     if(smoke && !GetEnvironmentVariableW(L"TOOLMAN_CI_PROBE",nullptr,0))return 4;
     LARGE_INTEGER n{},zero{};DWORD got=0;
     if(!GetFileSizeEx(file,&n)||n.QuadPart<=0||n.QuadPart>64*1024*1024||!SetFilePointerEx(file,zero,nullptr,FILE_BEGIN))return 2;
