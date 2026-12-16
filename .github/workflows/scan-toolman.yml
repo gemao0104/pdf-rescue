@@ -12,7 +12,7 @@ permissions:
 jobs:
   audit:
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Check existing ZIP and its components without running the app
         shell: python
@@ -44,13 +44,45 @@ jobs:
           check(0<a['size_in_bytes']<32*1024**2,'Unexpected archive size')
           log('Run '+str(a['workflow_run']['id'])+' / commit '+a['workflow_run']['head_sha']+' / '+a['digest'])
           log('Status is INCONCLUSIVE unless the final completion line appears.')
-          ps("if(!(Get-MpComputerStatus).AntivirusEnabled){throw 'Defender unavailable'}")
-          ps("Update-MpSignature")
-          status=json.loads(ps('Get-MpComputerStatus | Select-Object AntivirusEnabled,AMServiceEnabled,AntivirusSignatureVersion,AntivirusSignatureAge,AMRunningMode | ConvertTo-Json -Compress'))
-          log('Defender: '+json.dumps(status))
-          check(status['AntivirusEnabled'] and status['AMServiceEnabled'] and status['AMRunningMode']=='Normal' and status['AntivirusSignatureAge']<=1,'No active up-to-date Defender')
-          scanner=Path(os.environ['ProgramFiles'])/'Windows Defender'/'MpCmdRun.exe'
-          check(scanner.is_file(),'Defender scanner missing')
+          import time
+          def scanner_path():
+              platforms=Path(os.environ['ProgramData'])/'Microsoft'/'Windows Defender'/'Platform'
+              paths=list(platforms.glob('*/MpCmdRun.exe'))
+              if paths:return max(paths,key=lambda f:f.stat().st_mtime)
+              return Path(os.environ['ProgramFiles'])/'Windows Defender'/'MpCmdRun.exe'
+          def status_ready():
+              for delay in (0,10,20,30):
+                  if delay:time.sleep(delay)
+                  try:
+                      status=json.loads(ps("Get-MpComputerStatus | Select-Object AntivirusEnabled,AMServiceEnabled,AntivirusSignatureVersion,AntivirusSignatureAge,AMRunningMode | ConvertTo-Json -Compress"))
+                      log('Defender: '+json.dumps(status))
+                      if (status and status.get('AntivirusEnabled') is True and
+                          status.get('AMServiceEnabled') is True and status.get('AMRunningMode')=='Normal'):
+                          return status
+                  except (subprocess.SubprocessError,ValueError) as exc:
+                      log('Defender status temporarily unavailable: '+type(exc).__name__)
+              raise SystemExit('INCONCLUSIVE: active Defender unavailable on runner')
+          updated=False
+          for args in (['-SignatureUpdate'],['-SignatureUpdate','-MMPC']):
+              status_ready()
+              scanner=scanner_path()
+              check(scanner.is_file(),'Defender scanner missing')
+              log('Updating Defender via MpCmdRun '+ ' '.join(args))
+              try:
+                  code=subprocess.run([str(scanner),*args],timeout=180).returncode
+                  log('Update exit: 0x%08X' % (code & 0xffffffff))
+                  if code==0:
+                      updated=True
+                      break
+              except (subprocess.TimeoutExpired,OSError) as exc:
+                  log('Update error: '+str(exc))
+              time.sleep(15)
+          status=status_ready()
+          age=status.get('AntivirusSignatureAge')
+          check(updated,'INCONCLUSIVE: both Defender update attempts failed')
+          check(status.get('AntivirusSignatureVersion') and type(age) is int and 0<=age<=1,'INCONCLUSIVE: signatures stale or unknown')
+          scanner=scanner_path()
+          check(scanner.is_file(),'Defender scanner unavailable after update')
           start=ps('(Get-Date).ToUniversalTime().ToString("o")')
           os.environ['SCAN_START']=start
           def scan(p):
