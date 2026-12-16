@@ -118,6 +118,22 @@ def main(dist,out,version):
         tested=native.sha(stage/'index.html')
         compile_host(work,stage,sdk)
         native.verify_windows_pdf(stage)
+        def control(label):
+            folder=root/label
+            folder.mkdir()
+            print('Starting WebView2 idle control: '+label,flush=True)
+            try:
+                idle=network_check.run(stage/native.EXE,folder,idle=True)
+            finally:
+                record=folder/'probe.log'
+                if record.exists():print(record.read_text(encoding='ascii'),flush=True)
+            text=record.read_text(encoding='ascii')
+            if 'Session profile removed' not in text or 'Idle control ready' not in text or 'DownloadStarting event' in text or (folder/'probe.pdf').exists() or (folder/'probe.zip').exists():
+                raise RuntimeError('Invalid idle control')
+            network_check.review(idle,text)
+            idle['scope']='Idle control, no PDF import or export'
+            return idle
+        before=control('idle-before')
         print('Starting WebView2 smoke test',flush=True)
         try:
             report=network_check.run(stage/native.EXE,work)
@@ -129,6 +145,11 @@ def main(dist,out,version):
             raise RuntimeError('Missing cleanup or completion evidence')
         network_check.review(report,probe_log)
         check_output(work)
+        after=control('idle-after')
+        report['comparison']=network_check.compare(before,report,after)
+        report['idle_before']=before
+        report['idle_after']=after
+        print('Idle comparison: '+json.dumps(report['comparison']),flush=True)
         print('PASS WebView2 connect-src data URL block and session profile removal')
         assert tested==native.sha(stage/'index.html')
         (stage/'AppxManifest.xml').write_bytes(xml)

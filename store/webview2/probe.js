@@ -17,6 +17,7 @@
    }
    if(window.tmCsp==='allowed')return -1;
    if(window.tmCsp!=='denied')return 10;
+   if(window.toolmanIdle){if(!window.idleSeen){window.idleSeen=true;return 14;}return performance.now()>=16000?1:14;}
    const dt=new DataTransfer();
    const bytes=Uint8Array.from(atob('TEST_PDF'),c=>c.charCodeAt(0));
    dt.items.add(new File([bytes],'測試文件.pdf',{type:'application/pdf'}));
@@ -30,7 +31,7 @@
  if(!msg.includes('檔案已儲存')||el('split').disabled)return step+10;
  if(el('outputMemeNote').textContent!=='自己去下載找吧你')return -1;
  if(step===2){window.toolmanProbe=3;el('split').click();return step+10;}
- if(!window.toolmanSettle)window.toolmanSettle=performance.now();
- if(performance.now()-window.toolmanSettle<3000)return 13;
+ if(window.toolmanSettle===undefined)window.toolmanSettle=performance.now();
+ if(performance.now()-window.toolmanSettle<3000||performance.now()<16000)return 13;
  return 1;
 })()

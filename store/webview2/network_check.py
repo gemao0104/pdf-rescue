@@ -84,18 +84,21 @@ def netlog(data):
         return {'coverage':'inconclusive'}
     counts=Counter(names.get(e['type'],'other') for e in events)
     if counts['other']==len(events):return {'coverage':'inconclusive'}
-    return dict(coverage='parsed',events=len(events),
+    summary=traffic(events,names)
+    return dict(coverage='parsed',events=len(events),observations=summary,
                 **{k:counts[k] for k in ['TCP_CONNECT','SOCKET_BYTES_SENT','UDP_BYTES_SENT','DNS_TRANSACTION','HOST_RESOLVER_MANAGER_REQUEST']})
 
 def page_summary(log):
     counts=Counter(log.splitlines())
     return {k:counts['PAGE '+k] for k in ['document','blob','data','local_denied','external_denied','navigation_denied','popup_denied']}
 
-def run(exe,work):
+def run(exe,work,idle=False):
     raw=work/'netlog.json'
     tcp=TCP()
     env={**os.environ,'TOOLMAN_CI_PROBE':'1','WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS':f'--log-net-log="{raw}"'}
     try:
+        env.pop('TOOLMAN_CI_IDLE',None)
+        if idle:env['TOOLMAN_CI_IDLE']='1'
         start=time.monotonic()
         with subprocess.Popen([str(exe),'--smoke-test'],cwd=work,env=env) as proc:
             try:
@@ -133,3 +136,50 @@ def review(report,log):
     if reasons:print('::warning::'+' / '.join(reasons))
     report['review']=reasons
     report['scope']='Synthetic test only. TCP values count snapshots, not connections. Runtime event counts may include background operations. No packet capture or proof of zero egress.'
+
+def traffic(events,names):
+    # Only aggregate fields. Never persist URLs, query strings, IPs or headers.
+    from urllib.parse import urlsplit
+    groups=('microsoft.com','msedge.net','windows.com','windows.net','bing.com',
+            'microsoftonline.com','live.com','office.com','digicert.com','googleapis.com')
+    urls=Counter();verbs=Counter();sizes=Counter();observed=Counter()
+    for e in events:
+        name=names.get(e.get('type'))
+        fields=e.get('params') or {}
+        if not isinstance(fields,dict):continue
+        if name in ('SOCKET_BYTES_SENT','UDP_BYTES_SENT'):
+            size=fields.get('byte_count')
+            if type(size) is int and size>=0:
+                sizes[name]+=size;observed[name]+=1
+        if name!='URL_REQUEST_START_JOB':continue
+        url=fields.get('url')
+        if not isinstance(url,str):continue
+        try:
+            parsed=urlsplit(url)
+            host=parsed.hostname
+        except ValueError:continue
+        if parsed.scheme not in ('http','https','ws','wss') or not host:continue
+        host=host.lower().rstrip('.')
+        if host=='toolman.invalid':continue
+        group=next((g for g in groups if host==g or host.endswith('.'+g)),'other')
+        urls[group]+=1
+        verb=fields.get('method')
+        verbs[verb if verb in ('GET','POST','HEAD','PUT','PATCH','DELETE','OPTIONS') else 'other']+=1
+    return {'url_job_groups':dict(urls),'url_job_methods':dict(verbs),
+            'reported_bytes':dict(sizes),'events_with_byte_count':dict(observed)}
+
+def compare(before,active,after):
+    tests=[before,active,after]
+    rt=[r['runtime_events'] for r in tests]
+    sampled=[r['tcp_samples'] for r in tests]
+    if not all(x.get('coverage')=='parsed' and 'observations' in x for x in rt):
+        return {'coverage':'inconclusive'}
+    groups=[set(x['observations']['url_job_groups']) for x in rt]
+    common=groups[0]&groups[1]&groups[2]
+    unique=groups[1]-groups[0]-groups[2]
+    return {'coverage':'parsed','order':['idle_before','synthetic_pdf','idle_after'],
+            'groups_in_all_runs':sorted(common),'groups_only_with_pdf':sorted(unique),
+            'no_classified_url_jobs_in_runs':[not bool(x) for x in groups],
+            'child_nonloopback_snapshot_counts':[x['child_nonloopback'] for x in sampled],
+            'seconds':[r['seconds'] for r in tests],
+            'limits':'One sequence. Groups are suffix buckets, not verified attribution. No payload inspection. Empty groups do not establish absence of traffic.'}
