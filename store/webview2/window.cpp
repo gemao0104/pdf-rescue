@@ -27,6 +27,11 @@ static fs::path profile;
 static std::vector<BYTE> page;
 static ComPtr<ICoreWebView2Environment> env;
 static ComPtr<ICoreWebView2Controller> controller;
+// Single UI apartment, one new environment and GUID per launch.
+static ComPtr<ICoreWebView2Environment5> exitSource;
+static EventRegistrationToken exitToken{};
+static UINT32 browserPid=0;
+static bool watching=false, browserExited=false, closing=false;
 static ComPtr<ICoreWebView2> web;
 static ComPtr<ICoreWebView2DownloadStartingEventArgs> pending;
 static ComPtr<ICoreWebView2Deferral> waitSave;
@@ -179,10 +184,78 @@ static HRESULT resource(ICoreWebView2*,ICoreWebView2WebResourceRequestedEventArg
     CHECK(args->put_Response(response.Get()));
     return S_OK;
 }
+static void cleanupNote(const char* stage, unsigned long code){
+    char line[144];
+    sprintf_s(line,"Profile cleanup: %s code=%lu (0x%08lX)",stage,code,code);
+    trace(line);
+}
+static void watchBrowser(){
+    HRESULT hr=web->get_BrowserProcessId(&browserPid);
+    if(FAILED(hr)||!browserPid){cleanupNote("browser PID unavailable",hr);return;}
+    hr=env.As(&exitSource);
+    if(SUCCEEDED(hr)){
+        hr=exitSource->add_BrowserProcessExited(
+            Callback<ICoreWebView2BrowserProcessExitedEventHandler>(
+            [](ICoreWebView2Environment*,ICoreWebView2BrowserProcessExitedEventArgs* args)->HRESULT{
+                UINT32 id=0;
+                if(args && SUCCEEDED(args->get_BrowserProcessId(&id)) && id && id==browserPid){
+                    browserExited=true;
+                    trace("Profile cleanup: matching BrowserProcessExited");
+                }
+                return S_OK;
+            }).Get(),&exitToken);
+    }
+    watching=SUCCEEDED(hr);
+    if(!watching)cleanupNote("exit event unavailable",hr);
+}
+// Pump the WebView2 STA after the main loop has consumed WM_QUIT.
+static bool waitForBrowser(){
+    if(!watching || !browserPid)return false;
+    const ULONGLONG start=GetTickCount64();
+    while(!browserExited){
+        ULONGLONG elapsed=GetTickCount64()-start;
+        if(elapsed>=15000){cleanupNote("exit event timeout",WAIT_TIMEOUT);return false;}
+        DWORD result=MsgWaitForMultipleObjectsEx(0,nullptr,static_cast<DWORD>(15000-elapsed),
+            QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        if(result==WAIT_FAILED){cleanupNote("message wait failed",GetLastError());return false;}
+        MSG next{};
+        for(int n=0;n<64 && !browserExited && PeekMessageW(&next,nullptr,0,0,PM_REMOVE);++n){
+            if(next.message==WM_QUIT)continue;
+            TranslateMessage(&next);DispatchMessageW(&next);
+        }
+    }
+    return true;
+}
+static bool removeSession(){
+    if(profile.empty() || profile.filename().wstring().size()!=38 ||
+       profile.parent_path().filename()!=L"PDFToolman")return false;
+    const ULONGLONG start=GetTickCount64();
+    DWORD delay=50;
+    int attempts=0;
+    for(;;){
+        ++attempts;
+        std::error_code err;
+        fs::remove_all(profile,err);
+        std::error_code check;
+        const bool exists=fs::exists(profile,check);
+        if(!err && !check && !exists){
+            if(attempts>1)cleanupNote("removed after attempts",attempts);
+            return true;
+        }
+        const unsigned long code=err?err.value():(check?check.value():ERROR_DIR_NOT_EMPTY);
+        const ULONGLONG elapsed=GetTickCount64()-start;
+        if(attempts==1 || elapsed>=6000)cleanupNote("remove or absence check failed",code);
+        if(elapsed>=6000)return false;
+        Sleep((std::min)(delay,static_cast<DWORD>(6000-elapsed)));
+        delay=(std::min)(delay*2,500UL);
+    }
+}
 static HRESULT bindView(HRESULT hr,ICoreWebView2Controller* c){
+    if(closing){if(c)c->Close();return S_OK;}
     if(FAILED(hr)||!c)return failed(hr);
     trace("Controller ready");
     controller=c;resize();CHECK(c->get_CoreWebView2(&web));
+    watchBrowser();
     ComPtr<ICoreWebView2Settings> settings;
     CHECK(web->get_Settings(&settings));
     CHECK(settings->put_AreDevToolsEnabled(FALSE));
@@ -212,6 +285,7 @@ static HRESULT bindView(HRESULT hr,ICoreWebView2Controller* c){
     CHECK(web->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
         [](ICoreWebView2*,ICoreWebView2NavigationCompletedEventArgs* a)->HRESULT{
             if(!loading)return S_OK;
+            if(closing)return S_OK;
             BOOL ok=FALSE;a->get_IsSuccess(&ok);if(!ok)return failed(E_FAIL);
             loading=false;trace("Document loaded");
             if(smoke)SetTimer(win,2,350,nullptr);
@@ -235,6 +309,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
             if(FAILED(web->ExecuteScript(script.c_str(),Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
                 [](HRESULT hr,LPCWSTR result)->HRESULT{
                     polling=false;
+                    if(closing)return S_OK;
                     if(FAILED(hr)||!result||!wcscmp(result,L"null")||!wcscmp(result,L"-1"))return failed(E_UNEXPECTED);
                     static wstring last;
                     if(last!=result){
@@ -311,6 +386,7 @@ extern "C" int run_view(HINSTANCE inst,HANDLE file,BOOL test){
     HRESULT hr=CreateCoreWebView2EnvironmentWithOptions(nullptr,profile.c_str(),nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
             [](HRESULT result,ICoreWebView2Environment* e)->HRESULT{
+                if(closing)return S_OK;
                 if(FAILED(result)||!e)return failed(result);
                 env=e;
                 CHECK(e->CreateCoreWebView2Controller(win,Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(bindView).Get()));
@@ -319,28 +395,23 @@ extern "C" int run_view(HINSTANCE inst,HANDLE file,BOOL test){
     if(FAILED(hr))failed(hr);
     MSG m{};
     while(GetMessageW(&m,nullptr,0,0)>0){TranslateMessage(&m);DispatchMessageW(&m);}
-    if(waitSave){pending->put_Cancel(TRUE);waitSave->Complete();}
+    closing=true;
+    if(operation)operation->remove_StateChanged(change);
+    if(waitSave){if(pending)pending->put_Cancel(TRUE);waitSave->Complete();}
     waitSave.Reset();pending.Reset();operation.Reset();
-    // Each launch owns one fresh GUID folder. Never sweep other instances.
-    UINT32 pid=0;
-    HANDLE browser=nullptr;
-    if(web && SUCCEEDED(web->get_BrowserProcessId(&pid)) && pid)
-        browser=OpenProcess(SYNCHRONIZE,FALSE,pid);
-    if(controller)controller->Close();
-    web.Reset();controller.Reset();env.Reset();
-    bool stopped=false;
-    if(browser){
-        stopped=WaitForSingleObject(browser,8000)==WAIT_OBJECT_0;
-        CloseHandle(browser);
-    }else if(!pid)stopped=true;
+    if(controller){
+        HRESULT closeHr=controller->Close();
+        if(FAILED(closeHr))cleanupNote("controller close failed",closeHr);
+    }
+    web.Reset();controller.Reset();
+    const bool stopped=waitForBrowser();
+    if(watching)exitSource->remove_BrowserProcessExited(exitToken);
+    exitSource.Reset();env.Reset();
     bool removed=false;
-    if(stopped){
-        for(int i=0;i<25;i++){
-            std::error_code err;
-            fs::remove_all(profile,err);
-            if(!err && !fs::exists(profile,err) && !err){removed=true;break;}
-            Sleep(100);
-        }
+    if(stopped)removed=removeSession();
+    else{
+        // Never delete a possibly active profile on timeout.
+        trace("Profile cleanup: runtime exit not confirmed, deletion withheld");
     }
     if(removed)trace("Session profile removed");
     else{
