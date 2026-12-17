@@ -332,14 +332,67 @@ jobs:
           for n in ['PDFToolman.exe','index.html']:
               f,=[e for e in root.findall('.//StaticProperties/Files/File') if e.get('Name')==n]
               if f.get('Sha256','').lower()!=expected[n].lower():raise SystemExit('WACK file mismatch: '+n)
-          if root.get('PARTIAL_RUN')!='FALSE' or not any(t.get('NAME')=='DPIAwarenessValidation' and t.get('OPTIONAL')=='FALSE' for t in tests):
-              raise SystemExit('Incomplete WACK or missing required DPI check')
-          pending=[t for t in tests if result(t)!='PASS']
-          if pending:
-              note('Hold RC1 for manual review. No automatic Store submission.')
-          if total not in ('PASS','PASSED') or set(counts)!={'PASS'}:
-              raise SystemExit('WACK requires review. See summary and XML.')
-          note('PASS WACK on temporary signed candidate. Release validation still required.')
+          import re,hashlib
+          baseline={'11': ('User account control run level', 'TRUE'),
+           '2': ('Install signed driver and executable files', 'TRUE'),
+           '31': ('App manifest', 'FALSE'),
+           '45': ('App resources', 'TRUE'),
+           '46': ('Debug configuration', 'TRUE'),
+           '52': ('Special use capabilities', 'FALSE'),
+           '53': ('Properties', 'FALSE'),
+           '54': ('Type name correctness', 'FALSE'),
+           '55': ('Type name case-sensitivity', 'FALSE'),
+           '56': ('ExclusiveTo attribute', 'FALSE'),
+           '57': ('Type location', 'FALSE'),
+           '58': ('General metadata correctness', 'TRUE'),
+           '61': ('Branding', 'FALSE'),
+           '62': ('Private code signing', 'FALSE'),
+           '63': ('Platform appropriate files', 'TRUE'),
+           '70': ('Banned file analyzer', 'FALSE'),
+           '77': ('Application count', 'TRUE'),
+           '86': ('Registry checks', 'TRUE'),
+           '87': ('File association verbs', 'TRUE'),
+           '88': ('Blocked executables', 'TRUE'),
+           '89': ('Archive files usage', 'TRUE'),
+           '90': ('Resource Packages', 'FALSE'),
+           '91': ('Enterprise Features', 'FALSE'),
+           '92': ('DPIAwarenessValidation', 'FALSE')}
+          observed={t.get('INDEX'):(t.get('NAME'),t.get('OPTIONAL')) for t in tests}
+          if (root.get('PARTIAL_RUN')!='FALSE' or len(tests)!=len(baseline) or observed!=baseline
+                  or len(root.findall('.//TEST'))!=len(tests) or any(len(t.findall('RESULT'))!=1 for t in tests)):
+              raise SystemExit('Incomplete, duplicate or changed WACK suite. Manual review required.')
+          out=Path('rc-candidate')
+          meta=json.loads((out/'RC1.json').read_text(encoding='utf8'))
+          if (meta['version']!='4.1.0.0' or meta['version']!=os.environ['STORE_VERSION']
+                  or meta['signed'] is not False or meta['channel']!='internal-RC1'
+                  or meta['commit']!=os.environ['GITHUB_SHA']
+                  or meta['exe_sha256']!=expected['PDFToolman.exe'] or meta['html_sha256']!=expected['index.html']):
+              raise SystemExit('Candidate metadata mismatch')
+          if total in ('PASS','PASSED') and counts=={'PASS':24}:
+              note('PASS WACK on temporary signed copy. Internal only. Windows client review required.')
+          else:
+              dpi,=[t for t in tests if t.get('INDEX')=='92']
+              target='GEMAO.PDF_4.1.0.0_x64__ma6jagban61d6'
+              known=[rf'Failed to process the binary C:\Program Files\WindowsApps\{target}\PDFToolman.exe.',
+                     f'The app {target} is not DPI Aware.']
+              if (total!='WARNING' or counts!={'PASS':23,'WARNING':1} or result(dpi)!='WARNING'
+                      or root.get('VERSION')!='10.0.26100.9457' or root.get('OSVERSION')!='10.0.20348.0'
+                      or len(root.findall('.//MESSAGE'))!=2
+                      or [m.get('TEXT') for m in dpi.findall('./MESSAGES/MESSAGE')]!=known):
+                  raise SystemExit('Unreviewed WACK result. No candidate.')
+              evidence=temp/'dpi-evidence'
+              installed=(evidence/'installed.manifest').read_bytes()
+              if (installed!=(evidence/'copy.manifest').read_bytes()
+                      or hashlib.sha256(installed).hexdigest()!='349b9e44a4f910326a6f5f1e5c0bfe21a36ae7feb19e90728d370808dc9679ba'
+                      or (evidence/'installed-ok.txt').read_text(encoding='ascii')!=meta['exe_sha256']):
+                  raise SystemExit('Installed DPI evidence differs from reviewed RC1 configuration')
+              window=(evidence/'window.txt').read_text(encoding='utf-8-sig').strip()
+              if not re.fullmatch(r'PerMonitorV2 main window DPI=[1-9][0-9]*',window):
+                  raise SystemExit('Live PerMonitorV2 evidence required')
+              hold='HOLD: WACK #92 WARNING unresolved. Internal unsigned testing only. No Store submission. Windows client DPI review required.'
+              note(hold+' '+window)
+              print('::warning::'+hold)
+              (out/'HOLD.txt').write_text(hold+'\n'+window+'\n'+'\n'.join(known),encoding='utf8')
       - name: Uninstall exact test version and remove temporary trust
         if: always()
         shell: powershell
@@ -403,7 +456,22 @@ jobs:
             rc-candidate/SHA256SUMS.txt
           if-no-files-found: ignore
           retention-days: 7
-      - name: Retain unsigned internal candidate only on a clean locked run
+      - name: Recheck unsigned internal file and locked dependencies before upload
+        if: success() && !inputs.refresh_lock
+        shell: python
+        run: |
+          import json,hashlib,subprocess
+          from pathlib import Path
+          out=Path('rc-candidate')
+          meta=json.loads((out/'RC1.json').read_text(encoding='utf8'))
+          msix,=out.glob('*.msix')
+          lock=subprocess.check_output(['git','show','HEAD:package-lock.json'])
+          if hashlib.sha256(lock).hexdigest()!=meta['lock_sha256']:
+              raise SystemExit('Lock hash mismatch')
+          digest=hashlib.sha256(msix.read_bytes()).hexdigest()
+          if digest!=meta['msix_sha256'] or (out/'SHA256SUMS.txt').read_text(encoding='ascii').strip()!=digest+'  '+msix.name:
+              raise SystemExit('MSIX hash mismatch')
+      - name: Retain unsigned internal candidate only after locked checks
         if: success() && !inputs.refresh_lock
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
