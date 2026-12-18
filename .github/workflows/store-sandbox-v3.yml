@@ -1,4 +1,4 @@
-name: PDF Toolman - 4.1 RC1 - Sandbox v3.1
+name: PDF Toolman - 4.1 RC1 - Sandbox v3.2
 on:
   workflow_dispatch:
     inputs:
@@ -39,7 +39,7 @@ jobs:
               raise SystemExit(1)
           repo=env['GITHUB_REPOSITORY']
           ref=env['GITHUB_REF']
-          note('Sandbox v3.1 preflight | '+repo+' | '+ref)
+          note('Sandbox v3.2 preflight | '+repo+' | '+ref)
           if repo.lower()!='gemao0104/pdf-rescue':
               stop('Use gemao0104/pdf-rescue')
           if env['GITHUB_EVENT_NAME']!='workflow_dispatch':
@@ -228,6 +228,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Signature verification failed' }
           $sig=Get-AuthenticodeSignature -FilePath $msix
           if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $id) { throw 'Incorrect signer' }
+          (Get-FileHash -LiteralPath $msix -Algorithm SHA256).Hash | Set-Content -LiteralPath "$work\verified.sha256" -Encoding ASCII
           $full="GEMAO.PDF_$($env:STORE_VERSION)_x64__ma6jagban61d6"
           Set-Content "$work\target" $full -Encoding ASCII
           Add-AppxPackage -Path $msix
@@ -459,15 +460,47 @@ jobs:
               raise ValueError('Wrong public certificate')
           def sha(b):return hashlib.sha256(b).hexdigest()
           meta=json.loads(Path('rc-candidate/RC1.json').read_text())
-          with zipfile.ZipFile(signed) as z, zipfile.ZipFile(next(Path('rc-candidate').glob('*.msix'))) as orig:
-              if z.testzip() or len(z.namelist())!=len(orig.namelist())+1 or set(z.namelist())!=set(orig.namelist())|{'AppxSignature.p7x'}:
-                  raise ValueError('Unexpected signed package structure')
-              for name in orig.namelist():
-                  if name!='[Content_Types].xml' and z.read(name)!=orig.read(name):
-                      raise ValueError('Signed payload changed: '+name)
+          import io,collections
+          data=signed.read_bytes()
+          if sha(data)!=(work/'verified.sha256').read_text(encoding='ascii').strip().lower():
+              raise ValueError('Signed MSIX changed after Windows signature verification')
+          original,=Path('rc-candidate').glob('*.msix')
+          raw=original.read_bytes()
+          if sha(raw)!=meta['msix_sha256']:
+              raise ValueError('Original MSIX hash mismatch')
+          def report(message):
+              print(message,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f:
+                  print(message+'\n',file=f)
+          def inventory(z,label):
+              names=z.namelist()
+              dup=[n for n,c in collections.Counter(i.casefold() for i in names).items() if c>1]
+              report(label+' entries '+str(len(names))+' '+ascii(sorted(names)))
+              if dup: raise ValueError(label+' duplicate paths '+ascii(dup))
+              corrupt=z.testzip()
+              if corrupt is not None: raise ValueError(label+' CRC error '+ascii(corrupt))
+              return set(names)
+          with zipfile.ZipFile(io.BytesIO(data)) as z, zipfile.ZipFile(io.BytesIO(raw)) as orig:
+              before=inventory(orig,'Original')
+              after=inventory(z,'Signed')
+              added=after-before
+              removed=before-after
+              report('Added '+ascii(sorted(added))+' Removed '+ascii(sorted(removed)))
+              signature='AppxSignature.p7x'
+              catalog='AppxMetadata/CodeIntegrity.cat'
+              allowed={signature,catalog}
+              if before & allowed or signature not in added or removed or added-allowed:
+                  raise ValueError('MSIX difference rejected. Required new signature, optional CodeIntegrity catalog only. See inventory.')
+              for name in added:
+                  if not z.getinfo(name).file_size:
+                      raise ValueError('Empty signature metadata: '+name)
+              changed=[n for n in sorted(before) if orig.read(n)!=z.read(n)]
+              report('Changed '+ascii(changed))
+              if set(changed)-{'[Content_Types].xml'}:
+                  raise ValueError('Signed payload changed: '+ascii(changed))
               if sha(z.read('PDFToolman.exe'))!=meta['exe_sha256'] or sha(z.read('index.html'))!=meta['html_sha256']:
                   raise ValueError('Mismatched RC1 payload')
-          (inp/'test.msix').write_bytes(signed.read_bytes())
+          (inp/'test.msix').write_bytes(data)
           (inp/'public.cer').write_bytes(cert)
           def render(s):
               return s.replace('SIGNEDHASH',sha(signed.read_bytes())).replace('CERHASH',sha(cert)).replace('THUMBPRINT',thumb).replace('EXEHASH',meta['exe_sha256']).replace('HTMLHASH',meta['html_sha256']).encode('ascii')
