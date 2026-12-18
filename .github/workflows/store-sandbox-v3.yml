@@ -1,4 +1,4 @@
-name: PDF Toolman - 4.1 RC1 - Sandbox v3
+name: PDF Toolman - 4.1 RC1 - Sandbox v3.1
 on:
   workflow_dispatch:
     inputs:
@@ -7,14 +7,63 @@ on:
         default: false
         required: true
         type: boolean
+      allow_public_artifacts:
+        description: 'Public repo only: allow readers to download test MSIX, public certificate, PDF core and reports'
+        default: false
+        required: true
+        type: boolean
 permissions:
   contents: read
 jobs:
   core:
-    if: github.event.repository.private && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
+      - name: Check repository and branch before building
+        shell: python3 {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_OK: ${{ inputs.allow_public_artifacts }}
+          REFRESH: ${{ inputs.refresh_lock }}
+        run: |
+          import os, json
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          env=os.environ
+          def note(msg):
+              print(msg,flush=True)
+              with open(env['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f:
+                  print(msg+'\n',file=f)
+          def stop(msg):
+              note('STOP - '+msg)
+              raise SystemExit(1)
+          repo=env['GITHUB_REPOSITORY']
+          ref=env['GITHUB_REF']
+          note('Sandbox v3.1 preflight | '+repo+' | '+ref)
+          if repo.lower()!='gemao0104/pdf-rescue':
+              stop('Use gemao0104/pdf-rescue')
+          if env['GITHUB_EVENT_NAME']!='workflow_dispatch':
+              stop('Manual dispatch required')
+          try:
+              req=Request(env['GITHUB_API_URL']+'/repos/'+repo,headers={'Authorization':'Bearer '+env['GH_TOKEN'],'Accept':'application/vnd.github+json'})
+              with urlopen(req,timeout=20) as response:
+                  data=json.load(response)
+          except Exception as ex:
+              stop('Repository metadata unavailable: '+type(ex).__name__+' '+str(getattr(ex,'code','')))
+          branch=data.get('default_branch')
+          visibility=data.get('visibility')
+          note('Default branch: '+str(branch)+' | Visibility: '+str(visibility))
+          if not branch or ref!='refs/heads/'+branch:
+              stop('Use Run workflow on the default branch: '+str(branch))
+          if visibility=='public' and data.get('private') is False:
+              if env.get('PUBLIC_OK')!='true':
+                  stop('Public repository. Artifacts are readable by repository readers. Only if intended, start a new run with allow_public_artifacts enabled.')
+              note('Public artifact access explicitly acknowledged.')
+          elif visibility!='private' or data.get('private') is not True:
+              stop('Unknown or inconsistent visibility. No build.')
+          if env.get('REFRESH')=='true':
+              note('Lock refresh enabled. No Sandbox kit will be uploaded.')
+          note('PASS - preflight complete')
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
