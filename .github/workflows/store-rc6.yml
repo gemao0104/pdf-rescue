@@ -788,10 +788,20 @@ jobs:
                   raise SystemExit('Unreviewed WACK result. No candidate.')
               evidence=temp/'dpi-evidence'
               installed=(evidence/'installed.manifest').read_bytes()
-              if (installed!=(evidence/'copy.manifest').read_bytes()
-                      or hashlib.sha256(installed).hexdigest()!='0729dc2a0be47ec22c4ebf782025434fbbd5365c9083c68b540e648bc912514c'
-                      or (evidence/'installed-ok.txt').read_text(encoding='ascii')!=meta['exe_sha256']):
-                  raise SystemExit('Installed DPI evidence differs from reviewed RC6 configuration')
+              if installed!=(evidence/'copy.manifest').read_bytes():
+                  raise SystemExit('Installed and copied RT_MANIFEST differ')
+              if (evidence/'installed-ok.txt').read_text(encoding='ascii')!=meta['exe_sha256']:
+                  raise SystemExit('Installed EXE confirmation differs from candidate hash')
+              # The reviewed reference includes the assembly version. Check the actual
+              # version first, then compare every other byte to the reviewed reference.
+              identity_tag=b'<assemblyIdentity version="'
+              tag=identity_tag+meta['version'].encode('ascii')+b'"'
+              if installed.count(identity_tag)!=1 or installed.count(tag)!=1:
+                  raise SystemExit('RT_MANIFEST assembly version differs from candidate version')
+              reference=installed.replace(tag,identity_tag+b'4.1.3.0"',1)
+              if hashlib.sha256(reference).hexdigest()!='0729dc2a0be47ec22c4ebf782025434fbbd5365c9083c68b540e648bc912514c':
+                  raise SystemExit('RT_MANIFEST differs beyond version from reviewed DPI configuration')
+              note('PASS installed RT_MANIFEST version '+meta['version']+' and exact reviewed non-version bytes')
               window=(evidence/'window.txt').read_text(encoding='utf-8-sig').strip()
               if not re.fullmatch(r'PerMonitorV2 main window DPI=[1-9][0-9]*',window):
                   raise SystemExit('Live PerMonitorV2 evidence required')
