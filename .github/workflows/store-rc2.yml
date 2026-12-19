@@ -1,0 +1,735 @@
+name: PDF Toolman - 4.1 RC2 - Sandbox
+on:
+  workflow_dispatch:
+    inputs:
+      refresh_lock:
+        description: 'Refresh outdated package-lock.json in CI; download and commit the generated lock, then disable this option'
+        default: false
+        required: true
+        type: boolean
+      allow_public_artifacts:
+        description: 'Public repo only: allow readers to download test MSIX, public certificate, PDF core and reports'
+        default: false
+        required: true
+        type: boolean
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check repository and branch before building
+        shell: python3 {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_OK: ${{ inputs.allow_public_artifacts }}
+          REFRESH: ${{ inputs.refresh_lock }}
+        run: |
+          import os, json
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          env=os.environ
+          def note(msg):
+              print(msg,flush=True)
+              with open(env['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f:
+                  print(msg+'\n',file=f)
+          def stop(msg):
+              note('STOP - '+msg)
+              raise SystemExit(1)
+          repo=env['GITHUB_REPOSITORY']
+          ref=env['GITHUB_REF']
+          note('Sandbox RC2 preflight | '+repo+' | '+ref)
+          if repo.lower()!='gemao0104/pdf-rescue':
+              stop('Use gemao0104/pdf-rescue')
+          if env['GITHUB_EVENT_NAME']!='workflow_dispatch':
+              stop('Manual dispatch required')
+          try:
+              req=Request(env['GITHUB_API_URL']+'/repos/'+repo,headers={'Authorization':'Bearer '+env['GH_TOKEN'],'Accept':'application/vnd.github+json'})
+              with urlopen(req,timeout=20) as response:
+                  data=json.load(response)
+          except Exception as ex:
+              stop('Repository metadata unavailable: '+type(ex).__name__+' '+str(getattr(ex,'code','')))
+          branch=data.get('default_branch')
+          visibility=data.get('visibility')
+          note('Default branch: '+str(branch)+' | Visibility: '+str(visibility))
+          if not branch or ref!='refs/heads/'+branch:
+              stop('Use Run workflow on the default branch: '+str(branch))
+          if visibility=='public' and data.get('private') is False:
+              if env.get('PUBLIC_OK')!='true':
+                  stop('Public repository. Artifacts are readable by repository readers. Only if intended, start a new run with allow_public_artifacts enabled.')
+              note('Public artifact access explicitly acknowledged.')
+          elif visibility!='private' or data.get('private') is not True:
+              stop('Unknown or inconsistent visibility. No build.')
+          if env.get('REFRESH')=='true':
+              note('Lock refresh enabled. No Sandbox kit will be uploaded.')
+          note('PASS - preflight complete')
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.13'
+      - name: Generate RC2 desktop assets and set candidate version
+        shell: python
+        run: |
+          # Original 16-unit folded sheet and pixel cat. Rasterize directly as RGBA PNG.
+          from pathlib import Path
+          import struct,zlib
+          def chunk(tag,data):
+              return struct.pack('>I',len(data))+tag+data+struct.pack('>I',zlib.crc32(tag+data))
+          def pixel(x,y):
+              ink='11213B'
+              white='F9FAF5'
+              mint='45E6BF'
+              if not (1<=x<15 and 0<=y<16) or (y<5 and x>=10+y):return ink
+              if y<5 and x>=10:return mint
+              if 3<=x<13 and 4<=y<13:
+                  if y<7 and not (x<=y-1 or x>=16-y):return white
+                  if y==12 and x in (3,12):return white
+                  if y in (8,9) and x in (5,10):return mint
+                  if y==10 and x in (7,8):return 'FFAD71'
+                  return ink
+              return white
+          def png(w,h):
+              scale=h/20
+              buf=bytearray()
+              for j in range(h):
+                  buf.append(0)
+                  for i in range(w):
+                      x=int((i+.5-w/2)//scale)+8
+                      y=int((j+.5-h/2)//scale)+8
+                      buf.extend(bytes.fromhex(pixel(x,y)+'FF'))
+              return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(buf,9))+chunk(b'IEND',b'')
+          for n,w,h in [('Square44x44Logo',44,44),('Square150x150Logo',150,150),('StoreLogo',50,50),('Wide310x150Logo',310,150),('favicon',64,64)]:
+              (Path('store/assets')/(n+'.png')).write_bytes(png(w,h))
+
+          # Only the disposable runner checkout is changed. Keep RC1 on disk in the repository.
+          p=Path('store/rc1/candidate.py')
+          s=p.read_text(encoding='utf8')
+          if s.count('4.1.0.0')!=2 or 'internal-RC1' not in s:raise RuntimeError('Unexpected RC1 builder')
+          s=s.replace('4.1.0.0','4.1.1.0').replace('4.1.0-RC1','4.1.1-RC2').replace('RC1','RC2')
+          p.write_bytes(s.encode())
+      - name: Store-only assets and manifest validation
+        run: |
+          python store/test_store.py
+          python store/prepare_store.py
+      - name: Accept only empty transition dictionaries and update UI labels
+        shell: python
+        run: |
+          from pathlib import Path
+          def edit(source,old,new,n=1):
+              if source.count(old)!=n: raise RuntimeError('Unexpected source version: '+old[:60])
+              return source.replace(old,new)
+          p=Path('src/worker.js')
+          text=p.read_text(encoding='utf8')
+          old="""if(['AA','AF','PresSteps','Trans','Dur','B'].some(k=>p.node.has(name(k))))throw publicError('不支援含頁面動作或附件的 PDF');"""
+          new="""if(['AA','AF','PresSteps','Dur','B'].some(k=>p.node.has(name(k))))throw publicError('不支援含頁面動作或附件的 PDF');
+              // Only an actually empty PDF dictionary is accepted. Never carry it into output.
+              if(p.node.has(name('Trans'))){
+                const transition=lookup(p.node,'Trans');
+                if(!(transition instanceof PDFDict)||transition.keys().length!==0)
+                  throw publicError('不支援含頁面轉場設定的 PDF');
+                if(output)throw unsafe();
+              }"""
+          text=edit(text,old,new)
+          if "'PresSteps','B','Trans','Dur'" not in text:raise RuntimeError('Expected output sanitization missing')
+          p.write_bytes(text.encode())
+          p=Path('src/index.template.html')
+          text=edit(p.read_text(encoding='utf8'),'PDF RESCUE / LOCAL FIRST','PDF TOOLMAN / LOCAL FIRST')
+          text=edit(text,'Store Preview','4.1 RC2',2)
+          p.write_bytes(text.encode())
+      - name: Refresh dependency lock (explicit workflow option)
+        if: inputs.refresh_lock
+        run: |
+          npm install --package-lock-only --ignore-scripts --omit=optional --no-audit --no-fund
+          git diff --exit-code -- package.json
+      - name: Locked dependency installation and audit
+        run: |
+          npm ci --ignore-scripts --omit=optional --no-audit --no-fund
+          npm audit --omit=dev --omit=optional --audit-level=moderate
+      - name: Export audited lockfile for source control
+        if: inputs.refresh_lock
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: store-audited-package-lock
+          path: package-lock.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: PDF core and actual browser verification
+        run: |
+          npm test
+          node build.cjs
+          python -m pip install -r tests/requirements.txt
+          python -m playwright install --with-deps chromium
+          python tests/browser_test.py
+          python store/webview2/test.py dist/index.html
+          python store/rc1/test_rc.py dist/index.html
+          sha256sum package-lock.json | cut -d' ' -f1 > audited-lock.sha256
+      - name: Verify PDF import policy, merge, rotation and split ZIP
+        shell: python
+        run: |
+          import base64,subprocess,tempfile,sys
+          from pathlib import Path
+          with tempfile.TemporaryDirectory() as td:
+              d=Path(td)
+              (d/'dist').mkdir()
+              (d/'dist/index.html').write_bytes(Path('dist/index.html').read_bytes())
+              (d/'A.pdf').write_bytes(base64.b64decode('JVBERi0xLjMKJZOMi54gUmVwb3J0TGFiIEdlbmVyYXRlZCBQREYgZG9jdW1lbnQgKG9wZW5zb3VyY2UpCjEgMCBvYmoKPDwKL0YxIDIgMCBSIC9GMiAzIDAgUgo+PgplbmRvYmoKMiAwIG9iago8PAovQmFzZUZvbnQgL0hlbHZldGljYSAvRW5jb2RpbmcgL1dpbkFuc2lFbmNvZGluZyAvTmFtZSAvRjEgL1N1YnR5cGUgL1R5cGUxIC9UeXBlIC9Gb250Cj4+CmVuZG9iagozIDAgb2JqCjw8Ci9CYXNlRm9udCAvSGVsdmV0aWNhLUJvbGQgL0VuY29kaW5nIC9XaW5BbnNpRW5jb2RpbmcgL05hbWUgL0YyIC9TdWJ0eXBlIC9UeXBlMSAvVHlwZSAvRm9udAo+PgplbmRvYmoKNCAwIG9iago8PAovQ29udGVudHMgOSAwIFIgL01lZGlhQm94IFsgMCAwIDQyMCA2MDAgXSAvUGFyZW50IDggMCBSIC9SZXNvdXJjZXMgPDwKL0ZvbnQgMSAwIFIgL1Byb2NTZXQgWyAvUERGIC9UZXh0IC9JbWFnZUIgL0ltYWdlQyAvSW1hZ2VJIF0KPj4gL1JvdGF0ZSAwIC9UcmFucyA8PAoKPj4gCiAgL1R5cGUgL1BhZ2UKPj4KZW5kb2JqCjUgMCBvYmoKPDwKL0NvbnRlbnRzIDEwIDAgUiAvTWVkaWFCb3ggWyAwIDAgNDIwIDYwMCBdIC9QYXJlbnQgOCAwIFIgL1Jlc291cmNlcyA8PAovRm9udCAxIDAgUiAvUHJvY1NldCBbIC9QREYgL1RleHQgL0ltYWdlQiAvSW1hZ2VDIC9JbWFnZUkgXQo+PiAvUm90YXRlIDAgL1RyYW5zIDw8Cgo+PiAKICAvVHlwZSAvUGFnZQo+PgplbmRvYmoKNiAwIG9iago8PAovUGFnZU1vZGUgL1VzZU5vbmUgL1BhZ2VzIDggMCBSIC9UeXBlIC9DYXRhbG9nCj4+CmVuZG9iago3IDAgb2JqCjw8Ci9BdXRob3IgKGFub255bW91cykgL0NyZWF0aW9uRGF0ZSAoRDoyMDI2MTIxODAwMTE1MCswOCcwMCcpIC9DcmVhdG9yIChhbm9ueW1vdXMpIC9LZXl3b3JkcyAoKSAvTW9kRGF0ZSAoRDoyMDI2MTIxODAwMTE1MCswOCcwMCcpIC9Qcm9kdWNlciAoUmVwb3J0TGFiIFBERiBMaWJyYXJ5IC0gXChvcGVuc291cmNlXCkpIAogIC9TdWJqZWN0ICh1bnNwZWNpZmllZCkgL1RpdGxlICh1bnRpdGxlZCkgL1RyYXBwZWQgL0ZhbHNlCj4+CmVuZG9iago4IDAgb2JqCjw8Ci9Db3VudCAyIC9LaWRzIFsgNCAwIFIgNSAwIFIgXSAvVHlwZSAvUGFnZXMKPj4KZW5kb2JqCjkgMCBvYmoKPDwKL0ZpbHRlciBbIC9BU0NJSTg1RGVjb2RlIC9GbGF0ZURlY29kZSBdIC9MZW5ndGggMzIxCj4+CnN0cmVhbQpHYXJXNDpKXGteJSlxXTInXmw7aEE/a2EoZnMqJ2A1VXBRV3FRX25kUDdbK2koVlcoSWtiSjVaaj0jJj9KJ1UkaFVkT3MsKWg+JXVdZCIoVWM2MCMqVWQ2UykpW0IoUVJPdFpZMjxGdFwjL00tXWhmMnUlVXQkRT1OZGFsOiY7L3NGQGFcWmhWKioibyo5IlNiJSFfIS1HKicuTD9IV0ckRmMnWnRPLHNtbkM4cjJZMy8lZU9GdUkhOUtIQ2AyQkw3R3JFJXViV2ZyO1gpaFBQRkBnN1tKOFA7X0xFVlFJdUY7WUw3OjlgazpYK09ASS48OVZKUXI+M150KT07XFU5dTYnPDIvYkU7KWJBYD4hQCM1bDllJS5XQy9kbEBocCxXRm9eW2IrV0A0biYoI2A1U21KZ0ZwVFk6SD0wUC1tfj5lbmRzdHJlYW0KZW5kb2JqCjEwIDAgb2JqCjw8Ci9GaWx0ZXIgWyAvQVNDSUk4NURlY29kZSAvRmxhdGVEZWNvZGUgXSAvTGVuZ3RoIDMyMAo+PgpzdHJlYW0KR2FyVzQ6SlxrXiUpcV0yJ15sO2hBP2tgPWlFL10yT05MYi9eP2dkcSZ1JVBVX1VnLkFTUSVtZDNKc0AlcFp0QyguQiZiVCxPZCw2bUtwZ24kY20jZUMhaGFiYF4sZkJBckd1MVJTJjNCSzQjK2puJG0wSjYxNGxeJUpgQk0wSVVOQ1A3QkFyZVMxPzEjayc/VWAqTkRNTE5IaSE9cmRXWztrQGE4TE87RUhcU0VbZTtxZy87Qj4nZCZwc2goISwlT2RcKFhxdVktcm1wcWhOaTpxZnFAQmpPRDFFRGZsaE1nNkNMMmpHdDs9Jis2QyVxUVB0OXBCYD1fRFkrUnFdVGRkS149UTJSPytzOjErISg7Ml43cnQxMUMvUmFJREooWElobjErWy4+ZjAhPWhedUJyRWdLWGUuNWA9QVNxfj5lbmRzdHJlYW0KZW5kb2JqCnhyZWYKMCAxMQowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwNjEgMDAwMDAgbiAKMDAwMDAwMDEwMiAwMDAwMCBuIAowMDAwMDAwMjA5IDAwMDAwIG4gCjAwMDAwMDAzMjEgMDAwMDAgbiAKMDAwMDAwMDUxNCAwMDAwMCBuIAowMDAwMDAwNzA4IDAwMDAwIG4gCjAwMDAwMDA3NzYgMDAwMDAgbiAKMDAwMDAwMTAzNyAwMDAwMCBuIAowMDAwMDAxMTAyIDAwMDAwIG4gCjAwMDAwMDE1MTMgMDAwMDAgbiAKdHJhaWxlcgo8PAovSUQgCls8YTE2ZTZkNjdkYzJjNWE5ZmViYjEzNjVjZGFkZGIzODM+PGExNmU2ZDY3ZGMyYzVhOWZlYmIxMzY1Y2RhZGRiMzgzPl0KJSBSZXBvcnRMYWIgZ2VuZXJhdGVkIFBERiBkb2N1bWVudCAtLSBkaWdlc3QgKG9wZW5zb3VyY2UpCgovSW5mbyA3IDAgUgovUm9vdCA2IDAgUgovU2l6ZSAxMQo+PgpzdGFydHhyZWYKMTkyNAolJUVPRgo='))
+              (d/'B.pdf').write_bytes(base64.b64decode('JVBERi0xLjMKJZOMi54gUmVwb3J0TGFiIEdlbmVyYXRlZCBQREYgZG9jdW1lbnQgKG9wZW5zb3VyY2UpCjEgMCBvYmoKPDwKL0YxIDIgMCBSIC9GMiAzIDAgUgo+PgplbmRvYmoKMiAwIG9iago8PAovQmFzZUZvbnQgL0hlbHZldGljYSAvRW5jb2RpbmcgL1dpbkFuc2lFbmNvZGluZyAvTmFtZSAvRjEgL1N1YnR5cGUgL1R5cGUxIC9UeXBlIC9Gb250Cj4+CmVuZG9iagozIDAgb2JqCjw8Ci9CYXNlRm9udCAvSGVsdmV0aWNhLUJvbGQgL0VuY29kaW5nIC9XaW5BbnNpRW5jb2RpbmcgL05hbWUgL0YyIC9TdWJ0eXBlIC9UeXBlMSAvVHlwZSAvRm9udAo+PgplbmRvYmoKNCAwIG9iago8PAovQ29udGVudHMgOCAwIFIgL01lZGlhQm94IFsgMCAwIDQyMCA2MDAgXSAvUGFyZW50IDcgMCBSIC9SZXNvdXJjZXMgPDwKL0ZvbnQgMSAwIFIgL1Byb2NTZXQgWyAvUERGIC9UZXh0IC9JbWFnZUIgL0ltYWdlQyAvSW1hZ2VJIF0KPj4gL1JvdGF0ZSAwIC9UcmFucyA8PAoKPj4gCiAgL1R5cGUgL1BhZ2UKPj4KZW5kb2JqCjUgMCBvYmoKPDwKL1BhZ2VNb2RlIC9Vc2VOb25lIC9QYWdlcyA3IDAgUiAvVHlwZSAvQ2F0YWxvZwo+PgplbmRvYmoKNiAwIG9iago8PAovQXV0aG9yIChhbm9ueW1vdXMpIC9DcmVhdGlvbkRhdGUgKEQ6MjAyNjEyMTgwMDExNTArMDgnMDAnKSAvQ3JlYXRvciAoYW5vbnltb3VzKSAvS2V5d29yZHMgKCkgL01vZERhdGUgKEQ6MjAyNjEyMTgwMDExNTArMDgnMDAnKSAvUHJvZHVjZXIgKFJlcG9ydExhYiBQREYgTGlicmFyeSAtIFwob3BlbnNvdXJjZVwpKSAKICAvU3ViamVjdCAodW5zcGVjaWZpZWQpIC9UaXRsZSAodW50aXRsZWQpIC9UcmFwcGVkIC9GYWxzZQo+PgplbmRvYmoKNyAwIG9iago8PAovQ291bnQgMSAvS2lkcyBbIDQgMCBSIF0gL1R5cGUgL1BhZ2VzCj4+CmVuZG9iago4IDAgb2JqCjw8Ci9GaWx0ZXIgWyAvQVNDSUk4NURlY29kZSAvRmxhdGVEZWNvZGUgXSAvTGVuZ3RoIDMyMAo+PgpzdHJlYW0KR2FyVzQ6SlxrXiUpcV0yJ15sO2hBP2thKGZzMGtTSlExMzhvbj4yMjg4LkMhKFZXKElrYko1Wmo9JT40SWE4TT9VZE9zLCloPiV1XWRGQFljNjAjKlVkNlMpKVtCKFFST3RaYUM8UWIiIy9NLV1oZjJzTz8jNjBsYChLXV1AOE5JSjlLTENiUGMqMnMsSjpMSSE+IiIoJXInZVxWKiJmXVZgN11LI2wwLlQtSW5LUTtxVSM5Qj1qWCVxIWclci09ZzNgKEs3bGM6PjotXkQtKidKJTY/Kk9CZ1lvWkQsaUtVXGVlYHEnJ05cYG5sM2VSS3MhUGZKJ2Vba2RAUV1PJ1YkZihuOTNpdUpbRjVSK1E/JkFlOmxAO05KXTFgW1BKYVNddD5MbidMYE82S082YUpzKVlsKnE/SHVHQU5wfj5lbmRzdHJlYW0KZW5kb2JqCnhyZWYKMCA5CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDA2MSAwMDAwMCBuIAowMDAwMDAwMTAyIDAwMDAwIG4gCjAwMDAwMDAyMDkgMDAwMDAgbiAKMDAwMDAwMDMyMSAwMDAwMCBuIAowMDAwMDAwNTE0IDAwMDAwIG4gCjAwMDAwMDA1ODIgMDAwMDAgbiAKMDAwMDAwMDg0MyAwMDAwMCBuIAowMDAwMDAwOTAyIDAwMDAwIG4gCnRyYWlsZXIKPDwKL0lEIApbPGFjZmQ4OWFhMWEwYTg5MmZmZTkwOTIyMzZmM2IwMjAwPjxhY2ZkODlhYTFhMGE4OTJmZmU5MDkyMjM2ZjNiMDIwMD5dCiUgUmVwb3J0TGFiIGdlbmVyYXRlZCBQREYgZG9jdW1lbnQgLS0gZGlnZXN0IChvcGVuc291cmNlKQoKL0luZm8gNiAwIFIKL1Jvb3QgNSAwIFIKL1NpemUgOQo+PgpzdGFydHhyZWYKMTMxMgolJUVPRgo='))
+              (d/'test.cjs').write_text("const fs=require('node:fs'),assert=require('node:assert/strict');\nconst html=fs.readFileSync('dist/index.html','utf8');\nassert(html.includes('PDF TOOLMAN / LOCAL FIRST')&&html.includes('4.1 RC2')&&!html.includes('Store Preview'));\nconst code=JSON.parse(html.split('const WORKER_SOURCE=')[1].split(';\\n')[0]);\nglobal.self=globalThis;\nrequire('node:vm').runInThisContext(code);\nlet req=0;\nasync function send(op,data) {\n  let r; self.postMessage=value=>{r=value};\n  await self.onmessage({data:{op,req:++req,...data}});\n  assert.equal(r.req,req); return r;\n}\n(async()=>{\n const {PDFDocument,PDFName,PDFDict}=PDFLib;\n const a=fs.readFileSync('A.pdf'),b=fs.readFileSync('B.pdf');\n for(const [id,bytes,n] of [[1,a,2],[2,b,1]]){\n   assert(bytes.includes('/Trans <<'));const r=await send('add',{id,bytes});assert(r.ok,r.error);assert.equal(r.result.n,n);\n }\n const items=[{doc:2,index:0,rot:0},{doc:1,index:1,rot:90},{doc:1,index:0,rot:0}];\n const merged=await send('build',{items});assert(merged.ok,merged.error);\n const doc=await PDFDocument.load(merged.result);\n assert.deepEqual(doc.getPages().map(p=>p.getRotation().angle),[0,90,0]);\n assert(doc.getPages().every(p=>!p.node.has(PDFName.of('Trans'))));\n fs.writeFileSync('merged.pdf',merged.result);\n const zip=await send('split',{items,chunk:1});assert(zip.ok,zip.error);\n fs.writeFileSync('parts.zip',Buffer.from(await zip.result.arrayBuffer()));\n let id=3;\n for(const [key,value,accept] of [['emptyRef',{},true],['Trans',{S:'Dissolve'},false],['Trans',11,false],['AA',{},false],['AF',[],false],['PresSteps',{},false],['Dur',1,false],['B',[],false],['plain',{},true]]){\n   const input=await PDFDocument.load(b);const node=input.getPage(0).node;\n   if(key==='plain')node.delete(PDFName.of('Trans'));\n   else if(key==='emptyRef')node.set(PDFName.of('Trans'),input.context.register(input.context.obj({})));\n   else node.set(PDFName.of(key),input.context.obj(value));\n   const bytes=await input.save();\n   const r=await send('add',{id:id++,bytes});assert.equal(r.ok,accept,key+' '+r.error);\n   console.log('PASS',key,accept?'accepted':'rejected');\n }\n console.log('PASS original A/B, merge, rotate, split, strip Trans');\n})().catch(e=>{console.error(e);process.exitCode=1});\n",encoding='utf8')
+              subprocess.run(['node','test.cjs'],cwd=d,check=True,timeout=60)
+              subprocess.run([sys.executable,'-c',"import io,zipfile\nfrom pypdf import PdfReader\ndef check(p,idx):\n    assert '/Trans' not in p\n    assert ['B1','A2','A1'][idx] in p.extract_text()\n    assert p.rotation==[0,90,0][idx]\npages=PdfReader('merged.pdf').pages\nassert len(pages)==3\nfor i,p in enumerate(pages):check(p,i)\nwith zipfile.ZipFile('parts.zip') as z:\n    assert z.testzip() is None and sorted(z.namelist())==['part_001.pdf','part_002.pdf','part_003.pdf']\n    for i,n in enumerate(sorted(z.namelist())):\n        p,=PdfReader(io.BytesIO(z.read(n))).pages\n        check(p,i)\nprint('PASS PDF and ZIP contents match B1 A2 A1')\n"],cwd=d,check=True,timeout=60)
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rc2-core-internal
+          path: |
+            dist/
+            audited-lock.sha256
+          if-no-files-found: error
+          retention-days: 1
+  package:
+    env:
+      STORE_VERSION: '4.1.1.0'
+      PFN: GEMAO.PDF_ma6jagban61d6
+      SUBJECT: CN=C5B8F473-0523-40D2-AA63-43F09EEAD5AC
+    needs: core
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.13'
+      - name: Parse all Windows PowerShell test steps before building
+        shell: python
+        run: |
+          from pathlib import Path
+          import re,subprocess,textwrap
+          src=Path('.github/workflows/store-rc2.yml').read_text(encoding='utf-8-sig')
+          bodies=re.findall(r'(?m)^        shell: powershell\n(?:        timeout-minutes: \d+\n)?        run: \|\n((?:          [^\n]*\n?)+)',src)
+          assert len(bodies)==src.count('\n        shell: powershell\n')>=4
+          parser="$e=$null; $t=$null; [void][System.Management.Automation.Language.Parser]::ParseInput([Console]::In.ReadToEnd(),[ref]$t,[ref]$e); if($e.Count){$e | Format-List; exit 1}"
+          for body in bodies:
+              subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',parser],input=textwrap.dedent(body),text=True,check=True)
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: rc2-core-internal
+          path: rc-input
+      - name: Windows browser verification tools
+        run: |
+          python -m pip install -r tests/requirements.txt
+          python -m playwright install chromium
+      - name: Acquire signed WebView2 SDK on build runner
+        shell: pwsh
+        run: |
+          $version = '1.0.3650.58'
+          $root = Join-Path $env:RUNNER_TEMP 'wv-sdk'
+          nuget install Microsoft.Web.WebView2 -Version $version -OutputDirectory $root -Source https://api.nuget.org/v3/index.json -DirectDownload -NonInteractive -PackageSaveMode nupkg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dir = Join-Path $root "Microsoft.Web.WebView2.$version"
+          nuget verify -Signatures (Join-Path $dir "Microsoft.Web.WebView2.$version.nupkg")
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "WVSDK=$dir" >> $env:GITHUB_ENV
+      - name: Check Evergreen Runtime on disposable runner
+        shell: pwsh
+        run: |
+          $runtime = Join-Path ${env:ProgramFiles(x86)} 'Microsoft/EdgeWebView/Application/*/msedgewebview2.exe'
+          if (!(Test-Path $runtime)) {
+            $installer = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer
+            $sig = Get-AuthenticodeSignature $installer
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,') { throw 'Invalid runtime signature' }
+            $proc = Start-Process -FilePath $installer -ArgumentList '/silent','/install' -PassThru -Wait
+            if ($proc.ExitCode) { throw "Evergreen setup: $($proc.ExitCode)" }
+          }
+      - name: Generate RC2 desktop assets and set candidate version
+        shell: python
+        run: |
+          # Original 16-unit folded sheet and pixel cat. Rasterize directly as RGBA PNG.
+          from pathlib import Path
+          import struct,zlib
+          def chunk(tag,data):
+              return struct.pack('>I',len(data))+tag+data+struct.pack('>I',zlib.crc32(tag+data))
+          def pixel(x,y):
+              ink='11213B'
+              white='F9FAF5'
+              mint='45E6BF'
+              if not (1<=x<15 and 0<=y<16) or (y<5 and x>=10+y):return ink
+              if y<5 and x>=10:return mint
+              if 3<=x<13 and 4<=y<13:
+                  if y<7 and not (x<=y-1 or x>=16-y):return white
+                  if y==12 and x in (3,12):return white
+                  if y in (8,9) and x in (5,10):return mint
+                  if y==10 and x in (7,8):return 'FFAD71'
+                  return ink
+              return white
+          def png(w,h):
+              scale=h/20
+              buf=bytearray()
+              for j in range(h):
+                  buf.append(0)
+                  for i in range(w):
+                      x=int((i+.5-w/2)//scale)+8
+                      y=int((j+.5-h/2)//scale)+8
+                      buf.extend(bytes.fromhex(pixel(x,y)+'FF'))
+              return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(buf,9))+chunk(b'IEND',b'')
+          for n,w,h in [('Square44x44Logo',44,44),('Square150x150Logo',150,150),('StoreLogo',50,50),('Wide310x150Logo',310,150),('favicon',64,64)]:
+              (Path('store/assets')/(n+'.png')).write_bytes(png(w,h))
+
+          # Only the disposable runner checkout is changed. Keep RC1 on disk in the repository.
+          p=Path('store/rc1/candidate.py')
+          s=p.read_text(encoding='utf8')
+          if s.count('4.1.0.0')!=2 or 'internal-RC1' not in s:raise RuntimeError('Unexpected RC1 builder')
+          s=s.replace('4.1.0.0','4.1.1.0').replace('4.1.0-RC1','4.1.1-RC2').replace('RC1','RC2')
+          p.write_bytes(s.encode())
+      - name: Run test host separately then compile clean RC2
+        shell: pwsh
+        env:
+          REFRESHED: ${{ inputs.refresh_lock }}
+        run: |
+          Move-Item rc-input/dist dist
+          Move-Item rc-input/audited-lock.sha256 audited-lock.sha256
+          python store/webview2/build.py --version "$env:STORE_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python store/rc1/candidate.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Summarize six network observations without paths or URLs
+        shell: python
+        run: |
+          import json,os
+          from pathlib import Path
+          data=json.loads(Path('webview-preview/NETWORK-REPORT.json').read_bytes())
+          rows=['### RC2 WebView2 network observations (instrumented test build only)','Synthetic documents. Counts are events, not inspected payloads. No zero-traffic conclusion.','','| Phase | EXE TCP samples (nonlocal) | Child TCP samples (nonlocal) | Runtime GET | Runtime POST | External denied by page gate |','|---|---:|---:|---:|---:|---:|']
+          for phase in ['idle_before','preview','merge','split','full','idle_after']:
+              r=data if phase=='full' else data.get(phase,data.get('isolated',{}).get(phase,{}))
+              tcp=r.get('tcp_samples',{})
+              net=r.get('runtime_events',{})
+              methods=net.get('observations',{}).get('url_job_methods',{})
+              values=[tcp.get('host_nonloopback'),tcp.get('child_nonloopback'),methods.get('GET'),methods.get('POST'),r.get('page_requests',{}).get('external_denied')]
+              rows.append('| '+phase+' | '+' | '.join(str(x) if type(x) is int else 'unknown' for x in values)+' |')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f:print('\n'.join(rows),file=f)
+      - name: Verify unsigned identity and record expected payload hashes
+        shell: python
+        run: |
+          import os,hashlib,json,zipfile
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          def inspect_package(msix,version,publisher):
+              with zipfile.ZipFile(msix) as z:
+                  root=ET.fromstring(z.read('AppxManifest.xml'))
+                  ident=root.find('{*}Identity')
+                  app,=root.findall('./{*}Applications/{*}Application')
+                  assert [ident.get(k) for k in ('Name','Publisher','Version','ProcessorArchitecture')]==['GEMAO.PDF',publisher,version,'x64']
+                  assert app.get('Id')=='PDFRescue' and app.get('Executable')=='PDFToolman.exe'
+                  assert 'AppxSignature.p7x' not in z.namelist()
+                  assert len(z.namelist())==len(set(n.casefold() for n in z.namelist()))
+                  return {n:hashlib.sha256(z.read(n)).hexdigest() for n in ['PDFToolman.exe','index.html','SBOM.json','THIRD-PARTY-NOTICES.txt']}
+          assert __debug__
+          msix,=Path('rc-candidate').glob('*.msix')
+          expected=inspect_package(msix,os.environ['STORE_VERSION'],os.environ['SUBJECT'])
+          work=Path(os.environ['RUNNER_TEMP'])/'toolman-install'
+          work.mkdir()
+          (work/'expected.json').write_text(json.dumps(expected),encoding='ascii')
+          (work/'test.msix').write_bytes(msix.read_bytes())
+      - name: Temporary test signature and current-user MSIX installation
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $work=Join-Path $env:RUNNER_TEMP 'toolman-install'
+          $msix=Join-Path $work 'test.msix'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable GitHub runner required' }
+          if (Get-AppxPackage -Name GEMAO.PDF -AllUsers) { throw 'Existing installation, refusing to modify' }
+          if (Test-Path "$env:LOCALAPPDATA\Packages\$env:PFN") { throw 'Pre-existing user data' }
+          $sdk=Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\*\x64\signtool.exe'
+          $tool=(Get-Item $sdk | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          if (!$tool) { throw 'Windows SDK SignTool missing' }
+          $cert=New-SelfSignedCertificate -Type Custom -Subject $env:SUBJECT -KeyUsage DigitalSignature -KeyExportPolicy NonExportable -HashAlgorithm SHA256 -KeyLength 2048 -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddHours(24) -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3','2.5.29.19={text}')
+          $id=$cert.Thumbprint
+          Set-Content "$work\thumb" $id -Encoding ASCII
+          & $tool sign /fd SHA256 /s My /sha1 $id $msix
+          if ($LASTEXITCODE -ne 0) { throw 'Signing failed' }
+          Export-Certificate -Cert $cert -FilePath "$work\public.cer" | Out-Null
+          Remove-Item "Cert:\CurrentUser\My\$id" -DeleteKey -Force
+          Import-Certificate -FilePath "$work\public.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          & $tool verify /pa /v $msix
+          if ($LASTEXITCODE -ne 0) { throw 'Signature verification failed' }
+          $sig=Get-AuthenticodeSignature -FilePath $msix
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $id) { throw 'Incorrect signer' }
+          (Get-FileHash -LiteralPath $msix -Algorithm SHA256).Hash | Set-Content -LiteralPath "$work\verified.sha256" -Encoding ASCII
+          $full="GEMAO.PDF_$($env:STORE_VERSION)_x64__ma6jagban61d6"
+          Set-Content "$work\target" $full -Encoding ASCII
+          Add-AppxPackage -Path $msix
+          $pkg=Get-AppxPackage -Name GEMAO.PDF
+          if ($pkg.PackageFullName -ne $full -or $pkg.PackageFamilyName -ne $env:PFN -or $pkg.Publisher -ne $env:SUBJECT -or $pkg.Status -ne 'Ok') { throw 'Package registration mismatch' }
+          (Join-Path $pkg.InstallLocation PDFToolman.exe) | Set-Content "$work\installed-path.txt" -Encoding UTF8
+          $expected=Get-Content "$work\expected.json" -Raw | ConvertFrom-Json
+          foreach ($entry in $expected.PSObject.Properties) {
+            $file=Join-Path $pkg.InstallLocation $entry.Name
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $entry.Value) { throw "Payload mismatch $file" }
+          }
+          "PASS temporary signature, installed identity and four file hashes. $full" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Extract installed RT_MANIFEST and compare same-hash copy
+        shell: python
+        run: |
+          import os,subprocess,json,hashlib,shutil,sys
+          from pathlib import Path
+          sys.path.insert(0,'store/webview2')
+          from build import validate_dpi
+          temp=Path(os.environ['RUNNER_TEMP'])
+          work=temp/'toolman-install'
+          exe=Path((work/'installed-path.txt').read_text(encoding='utf-8-sig').strip())
+          expected=json.loads((work/'expected.json').read_text())['PDFToolman.exe']
+          mt=max((Path(os.environ['ProgramFiles(x86)'])/'Windows Kits/10/bin').glob('10.*/x64/mt.exe'),key=lambda p:tuple(map(int,p.parents[1].name.split('.'))))
+          copy=work/'PDFToolman.exe'
+          shutil.copyfile(exe,copy)
+          out=temp/'dpi-evidence'
+          out.mkdir()
+          lines=[]
+          def note(line):
+              lines.append(line)
+              print(line,flush=True)
+              (out/'diagnostic.txt').write_text('\n'.join(lines),encoding='utf8')
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f:print(line+'\n',file=f)
+          note('Test EXE SHA256 '+expected)
+          ok=[]
+          for label,file in [('installed',exe),('copy',copy)]:
+              if hashlib.sha256(file.read_bytes()).hexdigest()!=expected:raise SystemExit('EXE hash mismatch')
+              target=out/(label+'.manifest')
+              result=subprocess.run([str(mt),'-nologo','-inputresource:'+str(file)+';#1','-out:'+str(target)],timeout=45)
+              if result.returncode or not target.exists():
+                  note(label+' manifest extraction failed, exit '+str(result.returncode))
+                  continue
+              validate_dpi(target.read_bytes())
+              note('PASS '+label+' RT_MANIFEST #1: PerMonitorV2 and asInvoker')
+              ok.append(label)
+          if 'copy' not in ok:raise SystemExit('Independent manifest verification failed')
+          if 'installed' not in ok:
+              print('::warning::Installed path extraction failed; same-hash copy verified. Inspect folder access separately.')
+              note('Installed path extraction inconclusive; no change to WindowsApps permissions.')
+          else:
+              (out/'installed-ok.txt').write_text(expected,encoding='ascii')
+      - name: Start menu registration and shell activation
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $aumid="$env:PFN!PDFRescue"
+          $exe=Join-Path (Get-AppxPackage -Name GEMAO.PDF).InstallLocation PDFToolman.exe
+          for ($i=0;$i -lt 20;$i++) {
+            $entry=Get-StartApps | Where-Object { $_.AppID -eq $aumid }
+            if ($entry) { break }
+            Start-Sleep 1
+          }
+          if (!$entry) { throw "Start entry absent: $aumid" }
+          if (Get-Process PDFToolman -ErrorAction SilentlyContinue) { throw 'Unexpected running instance' }
+          Start-Process explorer.exe -ArgumentList "shell:AppsFolder\$aumid"
+          for ($i=0;$i -lt 45;$i++) {
+            Start-Sleep 1
+            $app=Get-Process PDFToolman -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe -and $_.MainWindowTitle -like 'PDF Toolman*' } | Select-Object -First 1
+            if ($app) {
+              $child=Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe' AND ParentProcessId=$($app.Id)"
+              if ($child) { break }
+            }
+          }
+          if (!$app -or !$child) { throw 'No confirmed WebView2 window from Start activation' }
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class ToolmanDpi {
+              [DllImport("user32.dll")] public static extern IntPtr GetWindowDpiAwarenessContext(IntPtr hwnd);
+              [DllImport("user32.dll")] public static extern bool AreDpiAwarenessContextsEqual(IntPtr a, IntPtr b);
+              [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+          }
+          '@
+          $app.Refresh()
+          $hwnd=$app.MainWindowHandle
+          $ctx=[ToolmanDpi]::GetWindowDpiAwarenessContext($hwnd)
+          $dpi=[ToolmanDpi]::GetDpiForWindow($hwnd)
+          if (!$dpi -or ![ToolmanDpi]::AreDpiAwarenessContextsEqual($ctx,[IntPtr](-4))) { throw 'Main window is not confirmed PerMonitorV2' }
+          "PASS live main window PerMonitorV2, DPI $dpi" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "PerMonitorV2 main window DPI=$dpi" | Set-Content "$env:RUNNER_TEMP\dpi-evidence\window.txt" -Encoding UTF8
+          $null=$app.Handle
+          Start-Sleep 3
+          if (!$app.CloseMainWindow() -or !$app.WaitForExit(30000) -or $app.ExitCode -ne 0) { throw 'Normal shutdown failed' }
+          "PASS Start entry, shell activation, WebView2 process and normal shutdown" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: WACK diagnostic on the installed package if the kit exists
+        shell: powershell
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference='Stop'
+          function Note([string]$line) {
+            Write-Host $line
+            $line | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          $kit=Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\App Certification Kit\appcert.exe'
+          if (!(Test-Path $kit)) {
+            Note 'WACK NOT RUN - kit unavailable on runner. Windows client validation required.'
+            Write-Host '::warning::WACK unavailable. Installation checks do not certify this package.'
+            exit 0
+          }
+          Note 'WACK diagnostic on temporary signed RC2 copy. Manual XML review and Windows client validation required.'
+          $full=Get-Content "$env:RUNNER_TEMP\toolman-install\target"
+          $report=Join-Path $env:RUNNER_TEMP 'toolman-wack.xml'
+          $reset=Start-Process $kit -ArgumentList 'reset' -Wait -PassThru
+          if ($reset.ExitCode -ne 0) { throw 'WACK reset failed' }
+          $run=Start-Process $kit -ArgumentList "test -packagefullname $full -reportoutputpath `"$report`"" -Wait -PassThru
+          Note "WACK exit $($run.ExitCode)"
+          if (!(Test-Path $report)) { throw 'WACK did not write a report' }
+          [xml]$doc=Get-Content $report -Raw
+          if (!$doc.DocumentElement -or $run.ExitCode -ne 0) { throw 'Review WACK failure or invalid XML' }
+          Note 'WACK report generated. Review the overall result and each failure before release.'
+      - name: Read WACK verdict and verify the tested build
+        shell: python
+        run: |
+          import os,json,collections
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          temp=Path(os.environ['RUNNER_TEMP'])
+          report=temp/'toolman-wack.xml'
+          def note(text):
+              print(text,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as stream:
+                  print(text+'\n',file=stream)
+          if not report.exists():
+              raise SystemExit('WACK unavailable: no report for this run')
+          root=ET.parse(report).getroot()
+          tests=root.findall('./REQUIREMENTS/REQUIREMENT/TEST')
+          def result(t):return (t.findtext('RESULT') or 'UNKNOWN').strip().upper()
+          total=root.get('OVERALL_RESULT','UNKNOWN').strip().upper()
+          counts=collections.Counter(map(result,tests))
+          note('WACK overall **'+total+'**. '+str(len(tests))+' tests. '+str(dict(counts)))
+          for t in tests:
+              if result(t)!='PASS' or t.get('INDEX')=='92':
+                  note('#'+t.get('INDEX','?')+' '+t.get('NAME','?')+' = '+result(t))
+                  for msg in t.findall('./MESSAGES/MESSAGE'):
+                      note(msg.get('TEXT','')[:400])
+          identity,=root.findall('.//Package/Identity')
+          if [identity.get(k) for k in ['Name','Publisher','Version','ProcessorArchitecture']]!=['GEMAO.PDF',os.environ['SUBJECT'],os.environ['STORE_VERSION'],'x64']:
+              raise SystemExit('Wrong WACK target')
+          expected=json.loads((temp/'toolman-install'/'expected.json').read_text(encoding='ascii'))
+          for n in ['PDFToolman.exe','index.html']:
+              f,=[e for e in root.findall('.//StaticProperties/Files/File') if e.get('Name')==n]
+              if f.get('Sha256','').lower()!=expected[n].lower():raise SystemExit('WACK file mismatch: '+n)
+          import re,hashlib
+          baseline={'11': ('User account control run level', 'TRUE'),
+           '2': ('Install signed driver and executable files', 'TRUE'),
+           '31': ('App manifest', 'FALSE'),
+           '45': ('App resources', 'TRUE'),
+           '46': ('Debug configuration', 'TRUE'),
+           '52': ('Special use capabilities', 'FALSE'),
+           '53': ('Properties', 'FALSE'),
+           '54': ('Type name correctness', 'FALSE'),
+           '55': ('Type name case-sensitivity', 'FALSE'),
+           '56': ('ExclusiveTo attribute', 'FALSE'),
+           '57': ('Type location', 'FALSE'),
+           '58': ('General metadata correctness', 'TRUE'),
+           '61': ('Branding', 'FALSE'),
+           '62': ('Private code signing', 'FALSE'),
+           '63': ('Platform appropriate files', 'TRUE'),
+           '70': ('Banned file analyzer', 'FALSE'),
+           '77': ('Application count', 'TRUE'),
+           '86': ('Registry checks', 'TRUE'),
+           '87': ('File association verbs', 'TRUE'),
+           '88': ('Blocked executables', 'TRUE'),
+           '89': ('Archive files usage', 'TRUE'),
+           '90': ('Resource Packages', 'FALSE'),
+           '91': ('Enterprise Features', 'FALSE'),
+           '92': ('DPIAwarenessValidation', 'FALSE')}
+          observed={t.get('INDEX'):(t.get('NAME'),t.get('OPTIONAL')) for t in tests}
+          if (root.get('PARTIAL_RUN')!='FALSE' or len(tests)!=len(baseline) or observed!=baseline
+                  or len(root.findall('.//TEST'))!=len(tests) or any(len(t.findall('RESULT'))!=1 for t in tests)):
+              raise SystemExit('Incomplete, duplicate or changed WACK suite. Manual review required.')
+          out=Path('rc-candidate')
+          meta=json.loads((out/'RC2.json').read_text(encoding='utf8'))
+          if (meta['version']!='4.1.1.0' or meta['version']!=os.environ['STORE_VERSION']
+                  or meta['signed'] is not False or meta['channel']!='internal-RC2'
+                  or meta['commit']!=os.environ['GITHUB_SHA']
+                  or meta['exe_sha256']!=expected['PDFToolman.exe'] or meta['html_sha256']!=expected['index.html']):
+              raise SystemExit('Candidate metadata mismatch')
+          if total in ('PASS','PASSED') and counts=={'PASS':24}:
+              note('PASS WACK on temporary signed copy. Internal only. Windows client review required.')
+          else:
+              dpi,=[t for t in tests if t.get('INDEX')=='92']
+              target='GEMAO.PDF_4.1.1.0_x64__ma6jagban61d6'
+              known=[rf'Failed to process the binary C:\Program Files\WindowsApps\{target}\PDFToolman.exe.',
+                     f'The app {target} is not DPI Aware.']
+              if (total!='WARNING' or counts!={'PASS':23,'WARNING':1} or result(dpi)!='WARNING'
+                      or root.get('VERSION')!='10.0.26100.9457' or root.get('OSVERSION')!='10.0.20348.0'
+                      or len(root.findall('.//MESSAGE'))!=2
+                      or [m.get('TEXT') for m in dpi.findall('./MESSAGES/MESSAGE')]!=known):
+                  raise SystemExit('Unreviewed WACK result. No candidate.')
+              evidence=temp/'dpi-evidence'
+              installed=(evidence/'installed.manifest').read_bytes()
+              if (installed!=(evidence/'copy.manifest').read_bytes()
+                      or hashlib.sha256(installed).hexdigest()!='038c310bf49e15a6a8e73b696e44bf428cd88a9a38a7dd58e4b01ac2ba624267'
+                      or (evidence/'installed-ok.txt').read_text(encoding='ascii')!=meta['exe_sha256']):
+                  raise SystemExit('Installed DPI evidence differs from reviewed RC2 configuration')
+              window=(evidence/'window.txt').read_text(encoding='utf-8-sig').strip()
+              if not re.fullmatch(r'PerMonitorV2 main window DPI=[1-9][0-9]*',window):
+                  raise SystemExit('Live PerMonitorV2 evidence required')
+              hold='HOLD: WACK #92 WARNING unresolved. Internal sandbox only. No Store submission. Windows client DPI review required.'
+              note(hold+' '+window)
+              print('::warning::'+hold)
+              (out/'HOLD.txt').write_text(hold+'\n'+window+'\n'+'\n'.join(known),encoding='utf8')
+      - name: Stage tested sandbox copy and public certificate only
+        if: success() && !inputs.refresh_lock
+        shell: python
+        run: |
+          import os,hashlib,json,re,zipfile,base64
+          from pathlib import Path
+          work=Path(os.environ['RUNNER_TEMP'])/'toolman-install'
+          out=Path('sandbox-kit')
+          inp=out/'Input'
+          inp.mkdir(parents=True,exist_ok=False)
+          signed=work/'test.msix'
+          cert=(work/'public.cer').read_bytes()
+          thumb=(work/'thumb').read_text(encoding='ascii').strip().upper()
+          if not re.fullmatch('[A-F0-9]{40}',thumb) or hashlib.sha1(cert).hexdigest().upper()!=thumb:
+              raise ValueError('Wrong public certificate')
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          meta=json.loads(Path('rc-candidate/RC2.json').read_text())
+          import io,collections
+          data=signed.read_bytes()
+          if sha(data)!=(work/'verified.sha256').read_text(encoding='ascii').strip().lower():
+              raise ValueError('Signed MSIX changed after Windows signature verification')
+          original,=Path('rc-candidate').glob('*.msix')
+          raw=original.read_bytes()
+          if sha(raw)!=meta['msix_sha256']:
+              raise ValueError('Original MSIX hash mismatch')
+          def report(message):
+              print(message,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f:
+                  print(message+'\n',file=f)
+          def inventory(z,label):
+              names=z.namelist()
+              dup=[n for n,c in collections.Counter(i.casefold() for i in names).items() if c>1]
+              report(label+' entries '+str(len(names))+' '+ascii(sorted(names)))
+              if dup: raise ValueError(label+' duplicate paths '+ascii(dup))
+              corrupt=z.testzip()
+              if corrupt is not None: raise ValueError(label+' CRC error '+ascii(corrupt))
+              return set(names)
+          with zipfile.ZipFile(io.BytesIO(data)) as z, zipfile.ZipFile(io.BytesIO(raw)) as orig:
+              before=inventory(orig,'Original')
+              after=inventory(z,'Signed')
+              added=after-before
+              removed=before-after
+              report('Added '+ascii(sorted(added))+' Removed '+ascii(sorted(removed)))
+              signature='AppxSignature.p7x'
+              catalog='AppxMetadata/CodeIntegrity.cat'
+              allowed={signature,catalog}
+              if before & allowed or signature not in added or removed or added-allowed:
+                  raise ValueError('MSIX difference rejected. Required new signature, optional CodeIntegrity catalog only. See inventory.')
+              for name in added:
+                  if not z.getinfo(name).file_size:
+                      raise ValueError('Empty signature metadata: '+name)
+              changed=[n for n in sorted(before) if orig.read(n)!=z.read(n)]
+              report('Changed '+ascii(changed))
+              if set(changed)-{'[Content_Types].xml'}:
+                  raise ValueError('Signed payload changed: '+ascii(changed))
+              if sha(z.read('PDFToolman.exe'))!=meta['exe_sha256'] or sha(z.read('index.html'))!=meta['html_sha256']:
+                  raise ValueError('Mismatched RC2 payload')
+          (inp/'test.msix').write_bytes(data)
+          (inp/'public.cer').write_bytes(cert)
+          def render(s):
+              return s.replace('SIGNEDHASH',sha(signed.read_bytes())).replace('CERHASH',sha(cert)).replace('THUMBPRINT',thumb).replace('EXEHASH',meta['exe_sha256']).replace('HTMLHASH',meta['html_sha256']).encode('ascii')
+          (out/'Start.cmd').write_bytes(render('@echo off\r\nsetlocal DisableDelayedExpansion\r\ncd /d "%~dp0" || exit /b 1\r\npowershell.exe -NoProfile -Command ^\r\n "$ErrorActionPreference=\'Stop\'; $dir=(Resolve-Path -LiteralPath \'.\\Input\').Path; $msix=Join-Path $dir \'test.msix\'; $cer=Join-Path $dir \'public.cer\';" ^\r\n "if((Get-FileHash -LiteralPath $msix).Hash -ne \'SIGNEDHASH\' -or (Get-FileHash -LiteralPath $cer).Hash -ne \'CERHASH\'){throw \'Wrong files\'};" ^\r\n "$cert=New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $cer; Write-Host \'Test certificate expires (local time):\' $cert.NotAfter; if((Get-Date) -ge $cert.NotAfter){throw \'Certificate expired. Rerun GitHub Sandbox RC2.\'};" ^\r\n "if(!(Test-Path -LiteralPath (Join-Path $dir \'MicrosoftEdgeWebView2RuntimeInstallerX64.exe\'))){throw \'Copy MicrosoftEdgeWebView2RuntimeInstallerX64.exe to Input\'};" ^\r\n "[xml]$cfg=Get-Content -Raw -LiteralPath \'.\\Test.xml\'; $cfg.Configuration.MappedFolders.MappedFolder.HostFolder=$dir; $path=Join-Path $env:TEMP (\'Toolman-\'+[guid]::NewGuid().ToString()+\'.wsb\'); $cfg.Save($path); Start-Process -FilePath (Join-Path $env:SystemRoot \'System32\\WindowsSandbox.exe\') -ArgumentList (([string][char]34)+$path+[char]34)"\r\nif errorlevel 1 pause\r\n'))
+          (inp/'Guest.cmd').write_bytes(render('@echo off\r\nsetlocal DisableDelayedExpansion\r\nif /i not "%USERNAME%"=="WDAGUtilityAccount" exit /b 1\r\nif /i not "%~dp0"=="C:\\ToolmanInput\\" exit /b 1\r\ncd /d "%SystemRoot%\\System32" || exit /b 1\r\necho [1/7] RC2 sandbox diagnostics\r\ntitle Toolman RC2 - Keep this window open\r\necho Wait for the next step. Desktop log stays until Sandbox closes.\r\npowershell.exe -NoProfile -Command ^\r\n "$ErrorActionPreference=\'Stop\'; $lock=Join-Path $env:TEMP \'ToolmanRC2.lock\';" ^\r\n "try { $handle=[IO.File]::Open($lock,\'OpenOrCreate\',\'ReadWrite\',\'None\') } catch { Write-Host \'Lock unavailable. Check the first window and desktop logs.\'; exit 2 };" ^\r\n "$recording=$false; $rc=0; try {" ^\r\n "$log=Join-Path ([Environment]::GetFolderPath(\'Desktop\')) (\'Toolman-\'+(Get-Date -Format \'HHmmss\')+\'-\'+$PID+\'.txt\'); Start-Transcript -LiteralPath $log -Force; $recording=$true;" ^\r\n "$src=\'C:\\ToolmanInput\\test.msix\'; $cer=\'C:\\ToolmanInput\\public.cer\'; $installed=$false; Write-Host \'[2/7] Verifying run RC2 and AppX\';" ^\r\n "if(!(Get-Command Add-AppxPackage -ErrorAction SilentlyContinue)){throw \'AppX unavailable in this sandbox\'}; if(Get-AppxPackage -Name GEMAO.PDF){throw \'Package already installed\'};" ^\r\n "$tmp=New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString())); $app=Join-Path $tmp.FullName \'test.msix\'; Copy-Item -LiteralPath $src -Destination $app;" ^\r\n "if((Get-FileHash $app).Hash -ne \'SIGNEDHASH\' -or (Get-FileHash $cer).Hash -ne \'CERHASH\'){throw \'Wrong build. This patch is for run RC2 only.\'};" ^\r\n "$c=[System.Security.Cryptography.X509Certificates.X509Certificate2]::new($cer); $id=$c.Thumbprint; $trust=\'Cert:\\LocalMachine\\TrustedPeople\\\'+$id; if((Test-Path $trust) -or (Get-Date) -ge $c.NotAfter){throw \'Existing trust or expired certificate\'};" ^\r\n "Add-Type -AssemblyName System.IO.Compression.FileSystem; $zip=[IO.Compression.ZipFile]::OpenRead($app); try { $stream=$zip.GetEntry(\'index.html\').Open(); try { $html=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash } finally { $stream.Dispose() } } finally { $zip.Dispose() };" ^\r\n "$wv=Join-Path ${env:ProgramFiles(x86)} \'Microsoft\\EdgeWebView\\Application\\*\\msedgewebview2.exe\'; if(!(Test-Path $wv)){ $exe=\'C:\\ToolmanInput\\MicrosoftEdgeWebView2RuntimeInstallerX64.exe\'; if(!(Test-Path $exe)){throw \'[6] Missing WebView2. Add Microsoft x64 Evergreen Standalone Installer to Input and restart sandbox.\'}; Write-Host \'[3/7] Copying and checking Microsoft installer\'; $local=Join-Path $tmp.FullName \'webview.exe\'; Copy-Item $exe $local; $exe=$local; $sig=Get-AuthenticodeSignature $exe; if($sig.Status -ne \'Valid\' -or $sig.SignerCertificate.Subject -notmatch \'O=Microsoft Corporation,\'){throw \'WebView2 installer signature not verified\'}; Write-Host \'[4/7] Installing WebView2\'; $p=Start-Process -FilePath $exe -ArgumentList \'/silent /install\' -PassThru; $clock=[Diagnostics.Stopwatch]::StartNew(); while(!$p.WaitForExit(5000)){Write-Host \'WebView2 elapsed seconds:\' ([int]$clock.Elapsed.TotalSeconds); if($clock.Elapsed.TotalSeconds -ge 240){throw \'WebView2 timed out. Close Sandbox.\'}}; Write-Host \'Installer exit:\' $p.ExitCode; if($p.ExitCode -ne 0 -or !(Test-Path $wv)){throw \'WebView2 install failed\'} };" ^\r\n "try { Write-Host \'[5/7] Verifying MSIX signature in Sandbox\'; Import-Certificate -FilePath $cer -CertStoreLocation Cert:\\LocalMachine\\TrustedPeople | Out-Null; $sig=Get-AuthenticodeSignature -FilePath $app; Write-Host $sig.Status $sig.StatusMessage; if($sig.Status -ne \'Valid\' -or $sig.SignerCertificate.Thumbprint -ne $id){throw \'Sandbox MSIX signature check failed. Stop.\'};" ^\r\n "Write-Host \'[6/7] Installing\'; Add-AppxPackage -Path $app; $installed=$true; $pkg=Get-AppxPackage -Name GEMAO.PDF; if($pkg.PackageFullName -ne \'GEMAO.PDF_4.1.1.0_x64__ma6jagban61d6\'){throw \'Unexpected identity\'}; if((Get-FileHash (Join-Path $pkg.InstallLocation \'PDFToolman.exe\')).Hash -ne \'EXEHASH\'){throw \'EXE mismatch\'}; if((Get-FileHash (Join-Path $pkg.InstallLocation \'index.html\')).Hash -ne $html){throw \'HTML mismatch\'};" ^\r\n "Write-Host \'[7/7] Checking Start registration\'; $aid=$pkg.PackageFamilyName+\'!PDFRescue\'; $exe=Join-Path $pkg.InstallLocation \'PDFToolman.exe\'; $seen=$null;" ^\r\n "for($i=0;$i -lt 15;$i++){ $entry=Get-StartApps -ErrorAction SilentlyContinue | Where-Object {$_.AppID -eq $aid}; if($entry){break}; Start-Sleep 1 }; Write-Host \'Start entry:\' ([bool]$entry) $aid;" ^\r\n "try { $cs=\'C:\\ToolmanInput\\Launch.cs\'; if((Get-FileHash $cs).Hash -ne \'36f244504fa68bfb76a1fa0b2d5cc410ecab06213a6c73b562b9f59c0da79b2a\'){throw \'Check Launch.cs\'}; Add-Type -Path $cs; $target=[ToolmanLaunch]::Open($aid); Write-Host \'Activation PID:\' $target } catch { Write-Host \'Activation error:\' $_.Exception.GetBaseException().Message; Write-Host \'Trying shell\'; Start-Process explorer.exe -ArgumentList (\'shell:AppsFolder\\\'+$aid) };" ^\r\n "$stable=0; $win=$false; $child=$false;" ^\r\n "for($i=0;$i -lt 90;$i++){ $proc=Get-Process PDFToolman -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $exe} | Select-Object -First 1;" ^\r\n "if($proc){ if(!$seen){$seen=$proc; $null=$seen.Handle; Write-Host \'Observed PID:\' $seen.Id}; $win=($proc.MainWindowHandle -ne [IntPtr]::Zero); $child=[bool](Get-CimInstance Win32_Process -Filter (\'ParentProcessId=\'+$proc.Id) -ErrorAction SilentlyContinue | Where-Object {$_.Name -eq \'msedgewebview2.exe\'}); if($win -and $child){$stable++}else{$stable=0}; if($stable -ge 6){break} } elseif($seen){break};" ^\r\n "if($i -in 0,10,30,60){Write-Host \'Waiting. Window:\' $win \'WebView2:\' $child}; Start-Sleep -Milliseconds 500 };" ^\r\n "if(!$seen){Write-Host \'NO PROCESS OBSERVED\'} elseif($seen.HasExited){Write-Host \'EXIT CODE:\' $seen.ExitCode} else {Write-Host \'Window:\' $win \'WebView2:\' $child \'Title:\' $proc.MainWindowTitle};" ^\r\n "if($stable -ge 6 -and (\'ToolmanLaunch\' -as [type])){Write-Host ([ToolmanLaunch]::Describe($proc.MainWindowHandle))}; if($stable -lt 6){Write-Host \'Launch unconfirmed. Check Start menu or capture this screen.\'}else{Write-Host \'Window detected. Check the visible PDF interface.\'};" ^\r\n "do { if($seen -and !$seen.HasExited -and (\'ToolmanLaunch\' -as [type])){$seen.Refresh(); Write-Host ([ToolmanLaunch]::Describe($seen.MainWindowHandle))}; $answer=Read-Host \'Enter checks DPI. Close Toolman then type END to uninstall\' } until($answer -eq \'END\') }" ^\r\n "finally { try { if($installed){Remove-AppxPackage -Package \'GEMAO.PDF_4.1.1.0_x64__ma6jagban61d6\'} } finally { if(Test-Path $trust){Remove-Item $trust -Force} } }; Write-Host \'Close the entire Sandbox now.\'" ^\r\n "} catch { Write-Host \'STOP\' $_.Exception.Message; Write-Host $_.InvocationInfo.PositionMessage; $rc=1 } finally { $handle.Dispose(); if($recording){Stop-Transcript} }; exit $rc"\r\necho Capture any STOP message before closing Sandbox.\r\npause\r\n'))
+          (out/'Test.xml').write_bytes(base64.b64decode('PENvbmZpZ3VyYXRpb24+DQogIDxOZXR3b3JraW5nPkRpc2FibGU8L05ldHdvcmtpbmc+DQogIDxWR3B1PkRpc2FibGU8L1ZHcHU+DQogIDxDbGlwYm9hcmRSZWRpcmVjdGlvbj5EaXNhYmxlPC9DbGlwYm9hcmRSZWRpcmVjdGlvbj4NCiAgPE1hcHBlZEZvbGRlcnM+DQogICAgPE1hcHBlZEZvbGRlcj48SG9zdEZvbGRlcj5JTlBVVDwvSG9zdEZvbGRlcj48U2FuZGJveEZvbGRlcj5DOlxUb29sbWFuSW5wdXQ8L1NhbmRib3hGb2xkZXI+PFJlYWRPbmx5PnRydWU8L1JlYWRPbmx5PjwvTWFwcGVkRm9sZGVyPg0KICA8L01hcHBlZEZvbGRlcnM+DQogIDxMb2dvbkNvbW1hbmQ+PENvbW1hbmQ+ZXhwbG9yZXIuZXhlIEM6XFRvb2xtYW5JbnB1dDwvQ29tbWFuZD48L0xvZ29uQ29tbWFuZD4NCjwvQ29uZmlndXJhdGlvbj4='))
+          (out/'Input/Launch.cs').write_bytes(base64.b64decode('dXNpbmcgU3lzdGVtOwp1c2luZyBTeXN0ZW0uUnVudGltZS5JbnRlcm9wU2VydmljZXM7CltDb21JbXBvcnQsIEd1aWQoIjJFOTQxMTQxLTdGOTctNDc1Ni1CQTFELTlERUNERTg5NEEzRCIpLCBJbnRlcmZhY2VUeXBlKENvbUludGVyZmFjZVR5cGUuSW50ZXJmYWNlSXNJVW5rbm93bildCmludGVyZmFjZSBJQXBwbGljYXRpb25BY3RpdmF0aW9uTWFuYWdlciB7CiBbUHJlc2VydmVTaWddIGludCBBY3RpdmF0ZUFwcGxpY2F0aW9uKFtNYXJzaGFsQXMoVW5tYW5hZ2VkVHlwZS5MUFdTdHIpXXN0cmluZyBhcHAsIFtNYXJzaGFsQXMoVW5tYW5hZ2VkVHlwZS5MUFdTdHIpXXN0cmluZyBhcmdzLCB1aW50IG9wdGlvbnMsIG91dCB1aW50IHBpZCk7Cn0KcHVibGljIHN0YXRpYyBjbGFzcyBUb29sbWFuTGF1bmNoIHsKIFtEbGxJbXBvcnQoInVzZXIzMi5kbGwiKV0gc3RhdGljIGV4dGVybiB1aW50IEdldERwaUZvcldpbmRvdyhJbnRQdHIgaCk7CiBbRGxsSW1wb3J0KCJ1c2VyMzIuZGxsIildIHN0YXRpYyBleHRlcm4gSW50UHRyIEdldFdpbmRvd0RwaUF3YXJlbmVzc0NvbnRleHQoSW50UHRyIGgpOwogW0RsbEltcG9ydCgidXNlcjMyLmRsbCIpXSBzdGF0aWMgZXh0ZXJuIGJvb2wgQXJlRHBpQXdhcmVuZXNzQ29udGV4dHNFcXVhbChJbnRQdHIgYSxJbnRQdHIgYik7CiBwdWJsaWMgc3RhdGljIHN0cmluZyBEZXNjcmliZShJbnRQdHIgaCl7CiAgcmV0dXJuICJEUEk9IitHZXREcGlGb3JXaW5kb3coaCkrIiBQZXJNb25pdG9yVjI9IitBcmVEcGlBd2FyZW5lc3NDb250ZXh0c0VxdWFsKEdldFdpbmRvd0RwaUF3YXJlbmVzc0NvbnRleHQoaCksbmV3IEludFB0cigtNCkpOwogfQogcHVibGljIHN0YXRpYyB1aW50IE9wZW4oc3RyaW5nIGFwcCkgewogIG9iamVjdCBvYmo9QWN0aXZhdG9yLkNyZWF0ZUluc3RhbmNlKFR5cGUuR2V0VHlwZUZyb21DTFNJRChuZXcgR3VpZCgiNDVCQTEyN0QtMTBBOC00NkVBLThBQjctNTZFQTkwNzg5NDNDIiksdHJ1ZSkpOwogIHRyeSB7CiAgIHVpbnQgcGlkOwogICBpbnQgaHI9KChJQXBwbGljYXRpb25BY3RpdmF0aW9uTWFuYWdlcilvYmopLkFjdGl2YXRlQXBwbGljYXRpb24oYXBwLG51bGwsMCxvdXQgcGlkKTsKICAgaWYoaHI8MCkgdGhyb3cgbmV3IENPTUV4Y2VwdGlvbigiQWN0aXZhdGlvbiBIUkVTVUxUIDB4Iitoci5Ub1N0cmluZygiWDgiKSsiICIrTWFyc2hhbC5HZXRFeGNlcHRpb25Gb3JIUihocikuTWVzc2FnZSxocik7CiAgIHJldHVybiBwaWQ7CiAgfSBmaW5hbGx5IHsgTWFyc2hhbC5SZWxlYXNlQ29tT2JqZWN0KG9iaik7IH0KIH0KfQ=='))
+          (out/'Input/A.pdf').write_bytes(base64.b64decode('JVBERi0xLjMKJZOMi54gUmVwb3J0TGFiIEdlbmVyYXRlZCBQREYgZG9jdW1lbnQgKG9wZW5zb3VyY2UpCjEgMCBvYmoKPDwKL0YxIDIgMCBSIC9GMiAzIDAgUgo+PgplbmRvYmoKMiAwIG9iago8PAovQmFzZUZvbnQgL0hlbHZldGljYSAvRW5jb2RpbmcgL1dpbkFuc2lFbmNvZGluZyAvTmFtZSAvRjEgL1N1YnR5cGUgL1R5cGUxIC9UeXBlIC9Gb250Cj4+CmVuZG9iagozIDAgb2JqCjw8Ci9CYXNlRm9udCAvSGVsdmV0aWNhLUJvbGQgL0VuY29kaW5nIC9XaW5BbnNpRW5jb2RpbmcgL05hbWUgL0YyIC9TdWJ0eXBlIC9UeXBlMSAvVHlwZSAvRm9udAo+PgplbmRvYmoKNCAwIG9iago8PAovQ29udGVudHMgOSAwIFIgL01lZGlhQm94IFsgMCAwIDQyMCA2MDAgXSAvUGFyZW50IDggMCBSIC9SZXNvdXJjZXMgPDwKL0ZvbnQgMSAwIFIgL1Byb2NTZXQgWyAvUERGIC9UZXh0IC9JbWFnZUIgL0ltYWdlQyAvSW1hZ2VJIF0KPj4gL1JvdGF0ZSAwIC9UcmFucyA8PAoKPj4gCiAgL1R5cGUgL1BhZ2UKPj4KZW5kb2JqCjUgMCBvYmoKPDwKL0NvbnRlbnRzIDEwIDAgUiAvTWVkaWFCb3ggWyAwIDAgNDIwIDYwMCBdIC9QYXJlbnQgOCAwIFIgL1Jlc291cmNlcyA8PAovRm9udCAxIDAgUiAvUHJvY1NldCBbIC9QREYgL1RleHQgL0ltYWdlQiAvSW1hZ2VDIC9JbWFnZUkgXQo+PiAvUm90YXRlIDAgL1RyYW5zIDw8Cgo+PiAKICAvVHlwZSAvUGFnZQo+PgplbmRvYmoKNiAwIG9iago8PAovUGFnZU1vZGUgL1VzZU5vbmUgL1BhZ2VzIDggMCBSIC9UeXBlIC9DYXRhbG9nCj4+CmVuZG9iago3IDAgb2JqCjw8Ci9BdXRob3IgKGFub255bW91cykgL0NyZWF0aW9uRGF0ZSAoRDoyMDI2MTIxODAwMTE1MCswOCcwMCcpIC9DcmVhdG9yIChhbm9ueW1vdXMpIC9LZXl3b3JkcyAoKSAvTW9kRGF0ZSAoRDoyMDI2MTIxODAwMTE1MCswOCcwMCcpIC9Qcm9kdWNlciAoUmVwb3J0TGFiIFBERiBMaWJyYXJ5IC0gXChvcGVuc291cmNlXCkpIAogIC9TdWJqZWN0ICh1bnNwZWNpZmllZCkgL1RpdGxlICh1bnRpdGxlZCkgL1RyYXBwZWQgL0ZhbHNlCj4+CmVuZG9iago4IDAgb2JqCjw8Ci9Db3VudCAyIC9LaWRzIFsgNCAwIFIgNSAwIFIgXSAvVHlwZSAvUGFnZXMKPj4KZW5kb2JqCjkgMCBvYmoKPDwKL0ZpbHRlciBbIC9BU0NJSTg1RGVjb2RlIC9GbGF0ZURlY29kZSBdIC9MZW5ndGggMzIxCj4+CnN0cmVhbQpHYXJXNDpKXGteJSlxXTInXmw7aEE/a2EoZnMqJ2A1VXBRV3FRX25kUDdbK2koVlcoSWtiSjVaaj0jJj9KJ1UkaFVkT3MsKWg+JXVdZCIoVWM2MCMqVWQ2UykpW0IoUVJPdFpZMjxGdFwjL00tXWhmMnUlVXQkRT1OZGFsOiY7L3NGQGFcWmhWKioibyo5IlNiJSFfIS1HKicuTD9IV0ckRmMnWnRPLHNtbkM4cjJZMy8lZU9GdUkhOUtIQ2AyQkw3R3JFJXViV2ZyO1gpaFBQRkBnN1tKOFA7X0xFVlFJdUY7WUw3OjlgazpYK09ASS48OVZKUXI+M150KT07XFU5dTYnPDIvYkU7KWJBYD4hQCM1bDllJS5XQy9kbEBocCxXRm9eW2IrV0A0biYoI2A1U21KZ0ZwVFk6SD0wUC1tfj5lbmRzdHJlYW0KZW5kb2JqCjEwIDAgb2JqCjw8Ci9GaWx0ZXIgWyAvQVNDSUk4NURlY29kZSAvRmxhdGVEZWNvZGUgXSAvTGVuZ3RoIDMyMAo+PgpzdHJlYW0KR2FyVzQ6SlxrXiUpcV0yJ15sO2hBP2tgPWlFL10yT05MYi9eP2dkcSZ1JVBVX1VnLkFTUSVtZDNKc0AlcFp0QyguQiZiVCxPZCw2bUtwZ24kY20jZUMhaGFiYF4sZkJBckd1MVJTJjNCSzQjK2puJG0wSjYxNGxeJUpgQk0wSVVOQ1A3QkFyZVMxPzEjayc/VWAqTkRNTE5IaSE9cmRXWztrQGE4TE87RUhcU0VbZTtxZy87Qj4nZCZwc2goISwlT2RcKFhxdVktcm1wcWhOaTpxZnFAQmpPRDFFRGZsaE1nNkNMMmpHdDs9Jis2QyVxUVB0OXBCYD1fRFkrUnFdVGRkS149UTJSPytzOjErISg7Ml43cnQxMUMvUmFJREooWElobjErWy4+ZjAhPWhedUJyRWdLWGUuNWA9QVNxfj5lbmRzdHJlYW0KZW5kb2JqCnhyZWYKMCAxMQowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwNjEgMDAwMDAgbiAKMDAwMDAwMDEwMiAwMDAwMCBuIAowMDAwMDAwMjA5IDAwMDAwIG4gCjAwMDAwMDAzMjEgMDAwMDAgbiAKMDAwMDAwMDUxNCAwMDAwMCBuIAowMDAwMDAwNzA4IDAwMDAwIG4gCjAwMDAwMDA3NzYgMDAwMDAgbiAKMDAwMDAwMTAzNyAwMDAwMCBuIAowMDAwMDAxMTAyIDAwMDAwIG4gCjAwMDAwMDE1MTMgMDAwMDAgbiAKdHJhaWxlcgo8PAovSUQgCls8YTE2ZTZkNjdkYzJjNWE5ZmViYjEzNjVjZGFkZGIzODM+PGExNmU2ZDY3ZGMyYzVhOWZlYmIxMzY1Y2RhZGRiMzgzPl0KJSBSZXBvcnRMYWIgZ2VuZXJhdGVkIFBERiBkb2N1bWVudCAtLSBkaWdlc3QgKG9wZW5zb3VyY2UpCgovSW5mbyA3IDAgUgovUm9vdCA2IDAgUgovU2l6ZSAxMQo+PgpzdGFydHhyZWYKMTkyNAolJUVPRgo='))
+          (out/'Input/B.pdf').write_bytes(base64.b64decode('JVBERi0xLjMKJZOMi54gUmVwb3J0TGFiIEdlbmVyYXRlZCBQREYgZG9jdW1lbnQgKG9wZW5zb3VyY2UpCjEgMCBvYmoKPDwKL0YxIDIgMCBSIC9GMiAzIDAgUgo+PgplbmRvYmoKMiAwIG9iago8PAovQmFzZUZvbnQgL0hlbHZldGljYSAvRW5jb2RpbmcgL1dpbkFuc2lFbmNvZGluZyAvTmFtZSAvRjEgL1N1YnR5cGUgL1R5cGUxIC9UeXBlIC9Gb250Cj4+CmVuZG9iagozIDAgb2JqCjw8Ci9CYXNlRm9udCAvSGVsdmV0aWNhLUJvbGQgL0VuY29kaW5nIC9XaW5BbnNpRW5jb2RpbmcgL05hbWUgL0YyIC9TdWJ0eXBlIC9UeXBlMSAvVHlwZSAvRm9udAo+PgplbmRvYmoKNCAwIG9iago8PAovQ29udGVudHMgOCAwIFIgL01lZGlhQm94IFsgMCAwIDQyMCA2MDAgXSAvUGFyZW50IDcgMCBSIC9SZXNvdXJjZXMgPDwKL0ZvbnQgMSAwIFIgL1Byb2NTZXQgWyAvUERGIC9UZXh0IC9JbWFnZUIgL0ltYWdlQyAvSW1hZ2VJIF0KPj4gL1JvdGF0ZSAwIC9UcmFucyA8PAoKPj4gCiAgL1R5cGUgL1BhZ2UKPj4KZW5kb2JqCjUgMCBvYmoKPDwKL1BhZ2VNb2RlIC9Vc2VOb25lIC9QYWdlcyA3IDAgUiAvVHlwZSAvQ2F0YWxvZwo+PgplbmRvYmoKNiAwIG9iago8PAovQXV0aG9yIChhbm9ueW1vdXMpIC9DcmVhdGlvbkRhdGUgKEQ6MjAyNjEyMTgwMDExNTArMDgnMDAnKSAvQ3JlYXRvciAoYW5vbnltb3VzKSAvS2V5d29yZHMgKCkgL01vZERhdGUgKEQ6MjAyNjEyMTgwMDExNTArMDgnMDAnKSAvUHJvZHVjZXIgKFJlcG9ydExhYiBQREYgTGlicmFyeSAtIFwob3BlbnNvdXJjZVwpKSAKICAvU3ViamVjdCAodW5zcGVjaWZpZWQpIC9UaXRsZSAodW50aXRsZWQpIC9UcmFwcGVkIC9GYWxzZQo+PgplbmRvYmoKNyAwIG9iago8PAovQ291bnQgMSAvS2lkcyBbIDQgMCBSIF0gL1R5cGUgL1BhZ2VzCj4+CmVuZG9iago4IDAgb2JqCjw8Ci9GaWx0ZXIgWyAvQVNDSUk4NURlY29kZSAvRmxhdGVEZWNvZGUgXSAvTGVuZ3RoIDMyMAo+PgpzdHJlYW0KR2FyVzQ6SlxrXiUpcV0yJ15sO2hBP2thKGZzMGtTSlExMzhvbj4yMjg4LkMhKFZXKElrYko1Wmo9JT40SWE4TT9VZE9zLCloPiV1XWRGQFljNjAjKlVkNlMpKVtCKFFST3RaYUM8UWIiIy9NLV1oZjJzTz8jNjBsYChLXV1AOE5JSjlLTENiUGMqMnMsSjpMSSE+IiIoJXInZVxWKiJmXVZgN11LI2wwLlQtSW5LUTtxVSM5Qj1qWCVxIWclci09ZzNgKEs3bGM6PjotXkQtKidKJTY/Kk9CZ1lvWkQsaUtVXGVlYHEnJ05cYG5sM2VSS3MhUGZKJ2Vba2RAUV1PJ1YkZihuOTNpdUpbRjVSK1E/JkFlOmxAO05KXTFgW1BKYVNddD5MbidMYE82S082YUpzKVlsKnE/SHVHQU5wfj5lbmRzdHJlYW0KZW5kb2JqCnhyZWYKMCA5CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDA2MSAwMDAwMCBuIAowMDAwMDAwMTAyIDAwMDAwIG4gCjAwMDAwMDAyMDkgMDAwMDAgbiAKMDAwMDAwMDMyMSAwMDAwMCBuIAowMDAwMDAwNTE0IDAwMDAwIG4gCjAwMDAwMDA1ODIgMDAwMDAgbiAKMDAwMDAwMDg0MyAwMDAwMCBuIAowMDAwMDAwOTAyIDAwMDAwIG4gCnRyYWlsZXIKPDwKL0lEIApbPGFjZmQ4OWFhMWEwYTg5MmZmZTkwOTIyMzZmM2IwMjAwPjxhY2ZkODlhYTFhMGE4OTJmZmU5MDkyMjM2ZjNiMDIwMD5dCiUgUmVwb3J0TGFiIGdlbmVyYXRlZCBQREYgZG9jdW1lbnQgLS0gZGlnZXN0IChvcGVuc291cmNlKQoKL0luZm8gNiAwIFIKL1Jvb3QgNSAwIFIKL1NpemUgOQo+PgpzdGFydHhyZWYKMTMxMgolJUVPRgo='))
+          (out/'HOLD.txt').write_text('Internal only. No release. Test certificate lasts 24 hours from issuance. Close Sandbox after use.')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
+              print('Sandbox only. Signed MSIX SHA-256: '+sha(signed.read_bytes())+' Public CER SHA-256: '+sha(cert),file=f)
+      - name: Uninstall exact test version and remove temporary trust
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $dir=Join-Path $env:RUNNER_TEMP 'toolman-install'
+          $issues=@()
+          $target="GEMAO.PDF_$($env:STORE_VERSION)_x64__ma6jagban61d6"
+          try {
+            if ((Test-Path "$dir\target") -and (Get-Content "$dir\target") -eq $target) {
+              $pkg=Get-AppxPackage -Name GEMAO.PDF | Where-Object { $_.PackageFullName -eq $target }
+              if ($pkg) {
+                $exe=Join-Path $pkg.InstallLocation PDFToolman.exe
+                Get-Process PDFToolman -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Stop-Process -Force
+                Remove-AppxPackage -Package $target
+              }
+              if (Get-AppxPackage -Name GEMAO.PDF | Where-Object { $_.PackageFullName -eq $target }) { throw 'Package still registered' }
+              $paths=@("$env:LOCALAPPDATA\Packages\$env:PFN","$env:LOCALAPPDATA\GEMAO\PDFToolman")
+              foreach ($path in $paths) {
+                if ((Test-Path $path) -and (Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop)) { $issues+="Residual entries: $path" }
+              }
+              'Checked package removal and known data folders.' | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            }
+          } catch { $issues+=$_.Exception.Message }
+          if (Test-Path "$dir\thumb") {
+            $id=Get-Content "$dir\thumb"
+            if ($id -notmatch '^[A-Fa-f0-9]{40}$') { throw 'Invalid test certificate thumbprint' }
+            foreach ($store in @('LocalMachine\TrustedPeople','CurrentUser\My')) {
+              try {
+                $path="Cert:\$store\$id"
+                if (Test-Path $path) {
+                  if ($store -eq 'CurrentUser\My') { Remove-Item $path -DeleteKey -Force }
+                  else { Remove-Item $path -Force }
+                }
+                if (Test-Path $path) { throw "Certificate remains in $store" }
+              } catch { $issues+=$_.Exception.Message }
+            }
+          }
+          if (Test-Path $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+          if ($issues.Count) { throw ($issues -join ' | ') }
+          'Cleanup finished. No Store submission or production signing.' | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Retain WACK XML only when generated
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Toolman-RC2-evidence
+          path: |
+            ${{ runner.temp }}/toolman-wack.xml
+            ${{ runner.temp }}/dpi-evidence/
+
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Retain candidate metadata even on a diagnostic warning
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Toolman-RC2-hashes
+          path: |
+            rc-candidate/RC2.json
+            rc-candidate/SHA256SUMS.txt
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Recheck unsigned internal file and locked dependencies before upload
+        if: success() && !inputs.refresh_lock
+        shell: python
+        run: |
+          import json,hashlib,subprocess
+          from pathlib import Path
+          out=Path('rc-candidate')
+          meta=json.loads((out/'RC2.json').read_text(encoding='utf8'))
+          msix,=out.glob('*.msix')
+          lock=subprocess.check_output(['git','show','HEAD:package-lock.json'])
+          if hashlib.sha256(lock).hexdigest()!=meta['lock_sha256']:
+              raise SystemExit('Lock hash mismatch')
+          digest=hashlib.sha256(msix.read_bytes()).hexdigest()
+          if digest!=meta['msix_sha256'] or (out/'SHA256SUMS.txt').read_text(encoding='ascii').strip()!=digest+'  '+msix.name:
+              raise SystemExit('MSIX hash mismatch')
+      - name: Upload sandbox kit after cleanup
+        if: success() && !inputs.refresh_lock
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Toolman-RC2-Sandbox
+          path: sandbox-kit/
+          if-no-files-found: error
+          retention-days: 1
