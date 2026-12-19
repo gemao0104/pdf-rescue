@@ -27,7 +27,19 @@ def patch(d):
         info.append(dict(name=name,version='2.1.5',license='OFL-1.1',sha256=after))
     policy="script-src 'sha256-"+csp(script)+"'"
     require(h.count(policy)==1,'Wrong input script digest')
-    h=h.replace(script,new).replace(policy,"script-src 'sha256-"+csp(new)+"'")
+    updated="script-src 'sha256-"+csp(new)+"'"
+    meta,=re.findall(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">',h)
+    require(meta.count(policy)==1,'Unexpected HTML CSP')
+    headers=[]
+    for filename,prefix in [('security-headers.txt','Content-Security-Policy: '),
+                            ('nginx-headers.conf','add_header Content-Security-Policy "')]:
+        body=(d/filename).read_text(encoding='utf8')
+        expected=prefix+meta+"; frame-ancestors 'none'"+('" always;' if filename.endswith('.conf') else '')
+        require(body.count(policy)==1 and [v for v in body.splitlines() if v.startswith(prefix)]==[expected],
+                'Header CSP disagrees with source HTML: '+filename)
+        headers.append((filename,body.replace(policy,updated)))
+    h=h.replace(script,new).replace(policy,updated)
+    require(all(v.count(updated)==1 and policy not in v for v in [h]+[v for _,v in headers]),'CSP sync failed')
     sbom=json.loads((d/'SBOM.json').read_bytes())
     pako,=[x for x in sbom['packages'] if x['name']=='pako']
     require(pako['version']=='1.0.11' and pako['integrity']=='sha512-4hLB8Py4zZce5s4yd9XzopqwVv/yGNhV1Bl8NTmCq1763HeK2+EwVTv+leGeL13Dnh2wfbqowVPXCIO0z4taYw==','Review pako version')
@@ -42,11 +54,11 @@ def patch(d):
         content=(here/n).read_text(encoding='utf8')
         require(sha(content.encode())=={'OFL.txt': '51ab6bf04f138a1231f98ba14812b92b8642c9bc20fb153169cfcf0ac9e3b829', 'PAKO-ZLIB.txt': '741487ff56e4659b1562c831892c8ecbe9e3437a4905ce1295430f4e69965f39'}[n],'Notice changed '+n)
         notices+=content+'\n'
-    for name,body in [('index.html',h),('THIRD-PARTY-NOTICES.txt',notices),('SBOM.json',json.dumps(sbom,ensure_ascii=False,indent=2))]:
+    for name,body in headers+[('index.html',h),('THIRD-PARTY-NOTICES.txt',notices),('SBOM.json',json.dumps(sbom,ensure_ascii=False,indent=2))]:
         require(name in records,'Missing checksum entry')
         (d/name).write_bytes(body.encode())
         records[name]=sha(body.encode())
     (d/'SHA256SUMS').write_bytes(''.join(f'{v}  {k}\n' for k,v in records.items()).encode())
     verify_hashes(d)
-    print('PASS four Liberation Sans 2.1.5 replacements, OFL, pako Zlib, SBOM and script hash')
+    print('PASS four Liberation Sans 2.1.5 replacements, OFL, pako Zlib, SBOM and synchronized HTML/HTTP/nginx CSP')
 if __name__=='__main__':patch(Path('dist'))
