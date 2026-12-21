@@ -497,8 +497,11 @@ jobs:
                   marks.set_data(f'q 0 g 24 180 {width-48} 48 re f Q'.encode('ascii'))
                   page[NameObject('/Contents')]=w._add_object(marks)""")
           print('4.1.10 WebView2 probe: two marked pages, blank-page warning tested separately')
-          if "merged.metadata.creator=='PDF Toolman 4.0'" in s:
-              change("merged.metadata.creator=='PDF Toolman 4.0'","merged.metadata.creator=='PDF Toolman 4.1'")
+          # Keep the WebView2 host's original Creator contract, independent of RC1.
+          gate="assert merged.metadata.creator=='PDF Toolman 4.0'"
+          if gate in s:
+              change(gate,gate+", f'WebView2 Creator expected PDF Toolman 4.0, got {merged.metadata.creator!r}'")
+          print('WebView2 Creator verification uses the original test host contract')
           change('def stage_test(mode):','def stage_test(mode,prefix=""):')
           change('folder=root/mode','folder=root/(prefix+mode)')
           start=s.index("        print('Starting WebView2 smoke test'")
