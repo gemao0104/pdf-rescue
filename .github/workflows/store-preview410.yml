@@ -489,6 +489,16 @@ jobs:
               global s
               if s.count(old)!=1:raise ValueError('Unexpected probe source: '+old)
               s=s.replace(old,new)
+          # Keep two rendered thumbnails mandatory. Use visible marks, since blank pages now warn.
+          change('    for width in [216,320]:w.add_blank_page(width,height=420)',"""    from pypdf.generic import DecodedStreamObject, NameObject
+              for width in [216,320]:
+                  page=w.add_blank_page(width,height=420)
+                  marks=DecodedStreamObject()
+                  marks.set_data(f'q 0 g 24 180 {width-48} 48 re f Q'.encode('ascii'))
+                  page[NameObject('/Contents')]=w._add_object(marks)""")
+          print('4.1.10 WebView2 probe: two marked pages, blank-page warning tested separately')
+          if "merged.metadata.creator=='PDF Toolman 4.0'" in s:
+              change("merged.metadata.creator=='PDF Toolman 4.0'","merged.metadata.creator=='PDF Toolman 4.1'")
           change('def stage_test(mode):','def stage_test(mode,prefix=""):')
           change('folder=root/mode','folder=root/(prefix+mode)')
           start=s.index("        print('Starting WebView2 smoke test'")
